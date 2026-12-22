@@ -30,6 +30,7 @@ DEFAULT = {
             "rerouting": 0.0, "approach_m": 250},
     "base_edits": [],
     "base_tls": {},
+    "base_police": {},
     "base_fixed_routes": [],
     "junctions": {},
     "mapping": [],
@@ -108,6 +109,19 @@ class Project:
         w = network.apply_edits(self.source_net, self.cfg.get("base_edits", []), self.base_net,
                                 lefthand=self.cfg.get("lefthand", True), log=self.path("net", "netconvert.log"))
         self._net = None
+        # node ids can change (joined or split junctions): find each counted junction's nodes again
+        from . import mapping
+        net = self.net()
+        changed = []
+        for name, jd in (self.cfg.get("junctions") or {}).items():
+            if "lat" in jd:
+                nodes = mapping.cluster_nodes(net, jd["lat"], jd["lon"], jd.get("radius", 30))
+                if nodes != jd.get("nodes"):
+                    changed.append(name)
+                jd["nodes"] = nodes
+        if changed:
+            self.save()
+            w = ["Note: junction nodes changed at %s; check the movement mapping (step 3)." % ", ".join(changed)] + list(w)
         return w
 
     def net(self):
@@ -197,7 +211,7 @@ class Project:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             for root, dirs, files in os.walk(self.dir):
                 rel = os.path.relpath(root, self.dir)
-                if not include_runs and rel.split(os.sep)[0] in ("runs", "scen"):
+                if not include_runs and rel.split(os.sep)[0] in ("runs", "scen", "recordings"):
                     continue
                 for f in files:
                     if f.endswith(".tmp"):

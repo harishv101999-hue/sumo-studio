@@ -321,6 +321,9 @@ def analyse_run(run_dir, scen_dir, net, junctions, relations, counts_df, pcu, a0
         res["movements"] = pd.DataFrame()
         res["fit_stats"] = {}
 
+    from . import police
+    res["police"] = police.summarise_log(os.path.join(run_dir, "police_log.csv"), a0, a1)
+
     # fixed routes and extra demand
     fr = ti[ti.id.str.startswith("fixed_")].copy()
     if len(fr):
@@ -345,7 +348,8 @@ def analyse_run(run_dir, scen_dir, net, junctions, relations, counts_df, pcu, a0
 
 KEYS = {"network": ["measure", "unit"], "junctions": ["junction", "control", "LOS"],
         "approaches": ["junction", "approach", "edge", "LOS"], "links": ["edge", "name", "LOS_vc"],
-        "movements": ["junction", "movement", "kind"], "fixed_routes": ["route"], "extra_demand": ["block"]}
+        "movements": ["junction", "movement", "kind"], "fixed_routes": ["route"], "extra_demand": ["block"],
+        "police": ["signal", "stage"]}
 TEXT_RECALC = {"junctions": ("LOS", "delay_s_per_veh"), "approaches": ("LOS", "delay_s_per_veh"),
                "links": ("LOS_vc", "v_c")}
 
@@ -456,7 +460,7 @@ def to_excel(path, scen_results, base_name, meta):
             round_df(nt, 2).to_excel(xw, sheet_name="Network", index=False)
         for name, sheet in (("junctions", "Junctions"), ("approaches", "Approaches"), ("links", "Links"),
                             ("movements", "Movements GEH"), ("fixed_routes", "Fixed routes"),
-                            ("extra_demand", "Extra demand")):
+                            ("extra_demand", "Extra demand"), ("police", "Police control")):
             row = 0
             wrote = False
             for sn, r in scen_results.items():

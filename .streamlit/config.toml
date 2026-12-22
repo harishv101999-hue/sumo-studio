@@ -1,0 +1,6 @@
+[server]
+maxUploadSize = 200
+runOnSave = false
+
+[theme]
+primaryColor = "#1f6feb"

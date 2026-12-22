@@ -137,12 +137,15 @@ def main(pdir, names):
             log("Preparing %s" % name)
             rep = scenarios.build(scen, p.base_net, routes, p.scen_dir(name), p.class_table(), mix,
                                   base_tls=p.cfg.get("base_tls"), base_fixed=p.cfg.get("base_fixed_routes"),
-                                  lefthand=p.cfg.get("lefthand", True), seed=1, log=p.path("runs", "netconvert.log"))
+                                  lefthand=p.cfg.get("lefthand", True), seed=1, log=p.path("runs", "netconvert.log"),
+                                  base_police=p.cfg.get("base_police"))
             st.setdefault("reports", {})[name] = rep
             dmd = rep.get("demand", {})
             msg = "%s: %d vehicles" % (name, dmd.get("vehicles", 0))
             if dmd.get("added") or dmd.get("removed"):
                 msg += ", growth %+d" % (dmd.get("added", 0) - dmd.get("removed", 0))
+            if rep.get("police"):
+                msg += ", police control at %s" % ", ".join(rep["police"])
             if dmd.get("rerouted"):
                 msg += ", %d re-routed around closed roads" % dmd["rerouted"]
             if dmd.get("dropped"):
@@ -154,6 +157,8 @@ def main(pdir, names):
             for w in [x for x in rep.get("warnings", []) if not x.startswith("Warning: Intersecting")][:5]:
                 log("%s: %s" % (name, w))
             opts = {k: ro[k] for k in ("step_length", "lateral_resolution", "time_to_teleport") if k in ro}
+            # saved states every 15 min from the simulation start: start points for recordings
+            opts["state_times"] = list(range(int(per["begin_min"] * 60), int(end), 900))
             rr = scen.get("rerouting")
             opts["rerouting"] = ro.get("rerouting", 0.0) if rr in (None, "") else rr
             for s in seeds:

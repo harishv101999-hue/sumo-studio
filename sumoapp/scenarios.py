@@ -36,7 +36,7 @@ SCENARIO_TYPES = {
 
 
 def new_scenario(name):
-    return {"name": name, "growth_pct": 0.0, "growth_by_class": {}, "net_edits": [], "tls": {},
+    return {"name": name, "growth_pct": 0.0, "growth_by_class": {}, "net_edits": [], "tls": {}, "police": {},
             "extra_demand": [], "fixed_routes": [], "rerouting": None, "notes": ""}
 
 
@@ -57,6 +57,12 @@ def describe(s):
         parts.append("%d junction control changes" % k["node_type"])
     if s.get("tls"):
         parts.append("%d signal timings" % len(s["tls"]))
+    pol = [k for k, v in (s.get("police") or {}).items() if v and v.get("enabled", True)]
+    if pol:
+        parts.append("police control at %d signals" % len(pol))
+    off = [k for k, v in (s.get("police") or {}).items() if v and not v.get("enabled", True)]
+    if off:
+        parts.append("fixed signals instead of police at %d" % len(off))
     if s.get("extra_demand"):
         tot = sum(float(d.get("in_vph", 0)) + float(d.get("out_vph", 0)) for d in s["extra_demand"])
         parts.append("%d extra demand blocks (%.0f veh/h)" % (len(s["extra_demand"]), tot))
@@ -238,7 +244,7 @@ def class_mix_from_counts(tidy, begin_min, end_min):
 
 
 def build(scen, base_net, base_routes, out_dir, vtype_table, class_mix, base_tls=None, base_fixed=None,
-          lefthand=True, seed=1, log=None):
+          lefthand=True, seed=1, log=None, base_police=None):
     """Write net.net.xml, demand.rou.xml, extra.rou.xml, fixed.rou.xml, vtypes.add.xml, tls.add.xml."""
     os.makedirs(out_dir, exist_ok=True)
     rep = {"warnings": []}
@@ -249,6 +255,11 @@ def build(scen, base_net, base_routes, out_dir, vtype_table, class_mix, base_tls
     tls = copy.deepcopy(base_tls or {})
     tls.update(scen.get("tls") or {})
     rep["warnings"] += network.signal_programs_xml(net, tls, os.path.join(out_dir, "tls.add.xml"))
+    from . import police
+    pol = copy.deepcopy(base_police or {})
+    pol.update(scen.get("police") or {})
+    rep["warnings"] += police.write_runtime(net, pol, os.path.join(out_dir, "police.json"), lefthand=lefthand)
+    rep["police"] = sorted(k for k, v in pol.items() if v and v.get("enabled", True))
     vtypes.write_vtypes(vtype_table, os.path.join(out_dir, "vtypes.add.xml"))
     rep["demand"] = scale_and_repair(base_routes, os.path.join(out_dir, "demand.rou.xml"), net,
                                      scen.get("growth_pct", 0) or 0, scen.get("growth_by_class") or {}, seed=seed)

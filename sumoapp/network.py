@@ -20,9 +20,11 @@ from . import env
 
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ]
+TILE_KM = 2.5  # areas wider than this are downloaded in tiles, so each request stays small
 
 ROAD_LEVELS = {
     "Main roads (motorway to tertiary)": "motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link",
@@ -51,33 +53,64 @@ def osm_options(join_dist=15, guess_signals=True):
 
 
 # --------------------------------------------------------------------------- OSM
-def fetch_osm(bounds, out_path, levels_regex, polygon=None, timeout=180):
-    """Download OSM roads for bounds=(south, west, north, east) or a polygon [(lat, lon), ...]."""
-    if polygon:
+def _overpass(query, timeout, log_lines):
+    """Try every Overpass server, twice, with a short pause. Returns (content, url)."""
+    import time
+    for attempt in range(2):
+        for url in OVERPASS_URLS:
+            try:
+                r = requests.post(url, data={"data": query}, timeout=timeout + 30,
+                                  headers={"User-Agent": "sumo-studio/1.1"})
+                if r.status_code == 200 and b"<osm" in r.content[:500]:
+                    return r.content, url
+                log_lines.append("%s answered %s" % (url.split("/")[2], r.status_code))
+            except requests.RequestException as exc:
+                log_lines.append("%s: %s" % (url.split("/")[2], type(exc).__name__))
+        time.sleep(5 + 10 * attempt)
+    raise RuntimeError("Could not download OpenStreetMap data. All map servers were busy (%s). "
+                       "Try again in a few minutes, choose main roads only, draw a smaller area, "
+                       "or upload an .osm file instead." % "; ".join(log_lines[-4:]))
+
+
+def _tiles(bounds, tile_km=TILE_KM):
+    import math
+    s, w, n, e = bounds
+    dlat = tile_km / 110.5
+    dlon = tile_km / (111.3 * max(math.cos(math.radians((s + n) / 2)), 0.1))
+    ny, nx = max(1, math.ceil((n - s) / dlat)), max(1, math.ceil((e - w) / dlon))
+    hy, hx = (n - s) / ny, (e - w) / nx
+    return [(s + i * hy, w + j * hx, s + (i + 1) * hy, w + (j + 1) * hx) for i in range(ny) for j in range(nx)]
+
+
+def fetch_osm(bounds, out_path, levels_regex, polygon=None, timeout=180, progress=None):
+    """Download OSM roads for bounds=(south, west, north, east), optionally clipped to a polygon
+    [(lat, lon), ...]. Large areas are fetched as tiles. Returns a list of .osm files and the server used."""
+    tiles = _tiles(bounds)
+    if polygon and len(tiles) == 1:
         poly = " ".join("%.6f %.6f" % (lat, lon) for lat, lon in polygon)
-        area = '(poly:"%s")' % poly
+        areas = ['(poly:"%s")' % poly]
     else:
-        s, w, n, e = bounds
-        area = "(%.6f,%.6f,%.6f,%.6f)" % (s, w, n, e)
-    q = ('[out:xml][timeout:%d];(way["highway"~"^(%s)$"]%s;);(._;>;);out body;'
-         % (timeout, levels_regex, area))
-    last = None
-    for url in OVERPASS_URLS:
-        try:
-            r = requests.post(url, data={"data": q}, timeout=timeout + 30,
-                              headers={"User-Agent": "sumo-studio/1.0"})
-            if r.status_code == 200 and b"<osm" in r.content[:500]:
-                with open(out_path, "wb") as fh:
-                    fh.write(r.content)
-                return url
-            last = "%s answered %s" % (url, r.status_code)
-        except requests.RequestException as exc:
-            last = "%s: %s" % (url, exc)
-    raise RuntimeError("Could not download OpenStreetMap data (%s)." % last)
+        areas = ["(%.6f,%.6f,%.6f,%.6f)" % t for t in tiles]
+    files, used, log_lines = [], set(), []
+    for i, area in enumerate(areas):
+        q = ('[out:xml][timeout:%d];(way["highway"~"^(%s)$"]%s;);(._;>;);out body;'
+             % (timeout, levels_regex, area))
+        content, url = _overpass(q, timeout, log_lines)
+        path = out_path if len(areas) == 1 else out_path.replace(".osm", "_%02d.osm" % i)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        files.append(path)
+        used.add(url.split("/")[2])
+        if progress:
+            progress((i + 1) / len(areas))
+    return files, ", ".join(sorted(used))
 
 
 def build_from_osm(osm_path, out_net, bounds=None, lefthand=True, join_dist=15, guess_signals=True, log=None,
-                   india_speeds=True):
+                   india_speeds=True, polygon=None):
+    """osm_path may be one path or a list of tile files."""
+    if isinstance(osm_path, (list, tuple)):
+        osm_path = ",".join(osm_path)
     types = [env.tool("..", "data", "typemap", "osmNetconvert.typ.xml")]
     if india_speeds:
         types.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "india_urban.typ.xml"))
@@ -85,7 +118,9 @@ def build_from_osm(osm_path, out_net, bounds=None, lefthand=True, join_dist=15, 
     cmd = [env.binary("netconvert"), "--osm-files", osm_path, "-o", out_net]
     if types:
         cmd += ["--type-files", ",".join(types)]
-    if bounds:
+    if polygon and len(polygon) >= 3:
+        cmd += ["--keep-edges.in-geo-boundary", ",".join("%.6f,%.6f" % (lon, lat) for lat, lon in polygon)]
+    elif bounds:
         s, w, n, e = bounds
         cmd += ["--keep-edges.in-geo-boundary", "%.6f,%.6f,%.6f,%.6f" % (w, s, e, n)]
     cmd += osm_options(join_dist, guess_signals) + base_options(lefthand) + ["--ignore-errors", "true"]
@@ -240,8 +275,9 @@ def build_from_gis(gdf, field_map, out_net, defaults, lefthand=True, split_at_cr
                     w = ' width="%.2f"' % (float(e["width"]) / e["lanes"])
                 except (TypeError, ValueError):
                     w = ""
-            fh.write('  <edge id=%s from="%s" to="%s" numLanes="%d" speed="%.2f" name=%s shape="%s"%s/>\n'
-                     % (quoteattr(e["id"]), e["frm"], e["to"], e["lanes"], e["speed"], quoteattr(str(e["name"])), sh, w))
+            nm = (" name=%s" % quoteattr(str(e["name"]))) if str(e["name"] or "").strip() else ""
+            fh.write('  <edge id=%s from="%s" to="%s" numLanes="%d" speed="%.2f"%s shape="%s"%s/>\n'
+                     % (quoteattr(e["id"]), e["frm"], e["to"], e["lanes"], e["speed"], nm, sh, w))
         fh.write("</edges>\n")
     cmd = [env.binary("netconvert"), "-n", nod, "-e", edg, "-o", out_net, "--proj.utm", "true",
            "--geometry.remove", "false", "--junctions.join", "true", "--junctions.join-dist", "8",
@@ -338,10 +374,10 @@ def tls_link_edges(net, tls_id):
 
 
 # --------------------------------------------------------------------------- edits
-EDIT_KINDS = ["lanes", "speed", "close", "add_link", "node_type", "remove_node"]
+EDIT_KINDS = ["lanes", "speed", "close", "add_link", "node_type", "move_node", "edge_shape", "join_nodes", "split_edge"]
 
 
-def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
+def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
     """Apply a list of edit dicts to src_net and write out_net.
 
     {"kind": "lanes", "edge": id, "value": n}
@@ -350,6 +386,11 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     {"kind": "add_link", "id": id, "from": node, "to": node, "lanes": n, "speed": km/h,
          "two_way": bool, "name": str, "from_latlon": [lat, lon] (new node), "to_latlon": [...]}
     {"kind": "node_type", "node": id, "value": "traffic_light" | "priority" | "allway_stop" | ...}
+    {"kind": "move_node", "node": id, "lat": .., "lon": ..}
+    {"kind": "edge_shape", "edge": id, "points": [[lat, lon], ...] (bend points between the end nodes),
+         "both": True also reshapes the opposite direction}
+    {"kind": "join_nodes", "nodes": [id, id, ...]}      (one junction from several nodes)
+    {"kind": "split_edge", "edge": id, "lat": .., "lon": .., "node": new node id, "both": True}
     """
     if not edits:
         shutil.copy(src_net, out_net)
@@ -357,6 +398,25 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     net = read(src_net, programs=False)
     tmp = tempfile.mkdtemp(prefix="patch_")
     nod_l, edg_l, del_l = [], [], []
+    join_warn = []
+    moved = {}
+    for ed in edits:
+        if ed.get("kind") == "move_node" and net.hasNode(ed["node"]):
+            moved[ed["node"]] = net.convertLonLat2XY(float(ed["lon"]), float(ed["lat"]))
+
+    def node_xy(nid):
+        return moved.get(nid) or net.getNode(nid).getCoord()
+
+    def reverse_of(e):
+        for o in e.getToNode().getOutgoing():
+            if o.getToNode() == e.getFromNode():
+                return o
+        return None
+    for ed in edits:
+        k = ed.get("kind")
+        if k == "move_node" and ed["node"] in moved:
+            x, y = moved[ed["node"]]
+            nod_l.append('<node id=%s x="%.2f" y="%.2f"/>' % (quoteattr(ed["node"]), x, y))
     for ed in edits:
         k = ed.get("kind")
         if k == "lanes" and net.hasEdge(ed["edge"]):
@@ -472,7 +532,213 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     code, out = env.run(cmd, log=log)
     if code != 0 or not os.path.exists(out_net):
         raise RuntimeError("netconvert failed while applying edits:\n" + _errors(out))
-    return _warnings(out)
+    return join_warn + _warnings(out)
+
+
+GEOMETRY_KINDS = ("edge_shape", "split_edge", "join_nodes")
+
+
+def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
+    """Apply a list of edit dicts to src_net and write out_net.
+
+    {"kind": "lanes", "edge": id, "value": n}
+    {"kind": "speed", "edge": id, "value": km/h}
+    {"kind": "close", "edge": id}                       (edge removed; also "both": True removes the reverse)
+    {"kind": "add_link", "id": id, "from": node, "to": node, "lanes": n, "speed": km/h,
+         "two_way": bool, "name": str, "from_latlon": [lat, lon] (new node), "to_latlon": [...]}
+    {"kind": "node_type", "node": id, "value": "traffic_light" | "priority" | "allway_stop" | ...}
+    {"kind": "move_node", "node": id, "lat": .., "lon": ..}
+    {"kind": "join_nodes", "nodes": [id, id, ...]}      (one junction from several nodes)
+    {"kind": "edge_shape", "edge": id, "points": [[lat, lon], ...] (bend points between the end nodes),
+         "both": True also reshapes the opposite direction}
+    {"kind": "split_edge", "edge": id, "lat": .., "lon": .., "node": new node id, "both": True}
+    Road and node edits go through a netconvert patch of the loaded network; shape and split edits
+    through a plain-XML round trip, because netconvert cannot patch those.
+    """
+    simple = [e for e in edits or [] if e.get("kind") not in GEOMETRY_KINDS]
+    geo = [e for e in edits or [] if e.get("kind") in GEOMETRY_KINDS]
+    if not geo:
+        return _apply_patch(src_net, simple, out_net, lefthand, log)
+    tmp = tempfile.mkdtemp(prefix="geo_")
+    mid = os.path.join(tmp, "stage1.net.xml")
+    w = _apply_patch(src_net, simple, mid, lefthand, log)
+    return w + _apply_geometry(mid, geo, out_net, lefthand, log)
+
+
+def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
+    import xml.etree.ElementTree as ET
+    net = read(src_net, programs=False)
+    tmp = tempfile.mkdtemp(prefix="plain_")
+    pre = os.path.join(tmp, "p")
+    code, out = env.run([env.binary("netconvert"), "-s", src_net, "--plain-output-prefix", pre] +
+                        base_options(lefthand, patch=True), log=log)
+    if code != 0:
+        raise RuntimeError("netconvert could not export the network:\n" + _errors(out))
+    edg_t = ET.parse(pre + ".edg.xml")
+    edges = {e.get("id"): e for e in edg_t.getroot().iter("edge")}
+    touched_edges, touched_nodes = set(), set()
+    after = {}
+    joins = []
+    nod_t = ET.parse(pre + ".nod.xml")
+
+    def reverse_of(e):
+        for o in e.getToNode().getOutgoing():
+            if o.getToNode() == e.getFromNode():
+                return o
+        return None
+    probs = []
+    for ed in edits:
+        k = ed["kind"]
+        if k == "join_nodes":
+            ids = [n for n in ed.get("nodes", []) if net.hasNode(n)]
+            c0 = net.getNode(ids[0]).getCoord() if ids else (0, 0)
+            if any(math.hypot(net.getNode(n).getCoord()[0] - c0[0], net.getNode(n).getCoord()[1] - c0[1]) > 80 for n in ids):
+                probs.append("Warning: nodes %s are more than 80 m apart and were not joined" % ", ".join(ids))
+            elif len(ids) >= 2:
+                joins.append(ids)
+            continue
+        if not net.hasEdge(ed.get("edge", "")):
+            probs.append("Warning: edge %s not found for a %s edit" % (ed.get("edge"), k))
+            continue
+        e = net.getEdge(ed["edge"])
+        r = reverse_of(e) if ed.get("both", True) else None
+        if k == "edge_shape":
+            pts = [net.convertLonLat2XY(float(lo), float(la)) for la, lo in ed.get("points", [])]
+            for ee, pp in [(e, pts)] + ([(r, pts[::-1])] if r is not None else []):
+                full = [ee.getFromNode().getCoord()] + pp + [ee.getToNode().getCoord()]
+                if ee.getID() in edges:
+                    edges[ee.getID()].set("shape", " ".join("%.2f,%.2f" % (q[0], q[1]) for q in full))
+                    touched_edges.add(ee.getID())
+        elif k == "split_edge":
+            x, y = net.convertLonLat2XY(float(ed["lon"]), float(ed["lat"]))
+            nid = ed.get("node") or "%s_split" % e.getID()
+            for ee in [e] + ([r] if r is not None else []):
+                pos = _position_on(ee, x, y)
+                if 1.0 < pos < ee.getLength() - 1.0 and ee.getID() in edges:
+                    sp = ET.SubElement(edges[ee.getID()], "split")
+                    sp.set("pos", "%.2f" % pos)
+                    sp.set("id", nid)
+                    sp.set("idBefore", ee.getID())
+                    sp.set("idAfter", ee.getID() + "_b")
+                    after[ee.getID()] = ee.getID() + "_b"
+                    touched_edges.add(ee.getID())
+                    touched_nodes.update([ee.getFromNode().getID(), ee.getToNode().getID()])
+                else:
+                    probs.append("Warning: split point is too close to the end of edge %s" % ee.getID())
+    # joins: one new node at the centre of the members; edges between members removed, edges ending
+    # at a member moved to the new node, connections there recomputed. (netconvert's own <join>
+    # gives a broken junction position in left-hand networks.)
+    nodes_el = {n.get("id"): n for n in nod_t.getroot().iter("node")}
+    rejoined = set()      # edges arriving at a joined junction (their connections are recomputed)
+    removed_e = set()     # edges inside a joined junction
+    for ids in joins:
+        ids = [i for i in ids if i in nodes_el]
+        if len(ids) < 2:
+            continue
+        xs = [float(nodes_el[i].get("x")) for i in ids]
+        ys = [float(nodes_el[i].get("y")) for i in ids]
+        cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
+        nid = "J_" + "_".join(ids)
+        typ = "traffic_light" if any(nodes_el[i].get("type", "").startswith("traffic_light") for i in ids) else "priority"
+        for i in ids:
+            nod_t.getroot().remove(nodes_el[i])
+        nn = ET.SubElement(nod_t.getroot(), "node")
+        nn.set("id", nid)
+        nn.set("x", "%.2f" % cx)
+        nn.set("y", "%.2f" % cy)
+        nn.set("type", typ)
+        members = set(ids)
+        for e in list(edg_t.getroot()):
+            if e.tag != "edge":
+                continue
+            f, t = e.get("from"), e.get("to")
+            if f in members and t in members:
+                edg_t.getroot().remove(e)
+                rejoined.add(e.get("id"))
+                removed_e.add(e.get("id"))
+                continue
+            if f in members or t in members:
+                shp = e.get("shape")
+                pts = shp.split() if shp else None
+                if f in members:
+                    e.set("from", nid)
+                    if pts:
+                        pts[0] = "%.2f,%.2f" % (cx, cy)
+                if t in members:
+                    e.set("to", nid)
+                    if pts:
+                        pts[-1] = "%.2f,%.2f" % (cx, cy)
+                    rejoined.add(e.get("id"))
+                if pts:
+                    e.set("shape", " ".join(pts))
+    if rejoined:
+        drop_tls = set()
+        for f in (pre + ".con.xml", pre + ".tll.xml"):
+            if not os.path.exists(f):
+                continue
+            t = ET.parse(f)
+            r_ = t.getroot()
+            for c in list(r_):
+                if c.tag == "connection" and (c.get("from") in rejoined or c.get("to") in removed_e):
+                    if c.get("tl"):
+                        drop_tls.add(c.get("tl"))
+                    r_.remove(c)
+            t.write(f)
+        for f in (pre + ".con.xml", pre + ".tll.xml"):
+            if not os.path.exists(f):
+                continue
+            t = ET.parse(f)
+            r_ = t.getroot()
+            for c in list(r_):
+                if c.tag == "tlLogic" and c.get("id") in drop_tls:
+                    r_.remove(c)
+                elif c.tag == "connection" and c.get("tl") in drop_tls:
+                    if f.endswith(".tll.xml"):
+                        r_.remove(c)
+                    else:
+                        for a in ("tl", "linkIndex", "linkIndex2"):
+                            c.attrib.pop(a, None)
+            t.write(f)
+    edg_t.write(pre + ".edg.xml")
+    nod_t.write(pre + ".nod.xml")
+    # connections leaving a split edge now leave its second part
+    for f in (pre + ".con.xml", pre + ".tll.xml"):
+        if not os.path.exists(f) or not after:
+            continue
+        t = ET.parse(f)
+        for c in t.getroot().iter("connection"):
+            if c.get("from") in after:
+                c.set("from", after[c.get("from")])
+        t.write(f)
+    cmd = [env.binary("netconvert"), "-n", pre + ".nod.xml", "-e", pre + ".edg.xml", "-x", pre + ".con.xml",
+           "-o", out_net]
+    if os.path.exists(pre + ".tll.xml"):
+        cmd += ["-i", pre + ".tll.xml"]
+    if os.path.exists(pre + ".typ.xml"):
+        cmd += ["-t", pre + ".typ.xml"]
+    cmd += base_options(lefthand, patch=True) + ["--ignore-errors", "true"]
+    code, out = env.run(cmd, log=log)
+    if code != 0 or not os.path.exists(out_net):
+        raise RuntimeError("netconvert failed while applying shape/split edits:\n" + _errors(out))
+    return probs + _warnings(out)
+
+
+def _position_on(edge, x, y):
+    """Distance along the edge (m) of the point on its shape closest to (x, y)."""
+    shp = edge.getShape()
+    best, pos, run = None, 0.0, 0.0
+    for (ax, ay), (bx, by) in zip(shp[:-1], shp[1:]):
+        dx, dy = bx - ax, by - ay
+        L = math.hypot(dx, dy)
+        if L <= 0:
+            continue
+        t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (L * L)))
+        d = math.hypot(ax + t * dx - x, ay + t * dy - y)
+        if best is None or d < best:
+            best, pos = d, run + t * L
+        run += L
+    geo_len = run or 1.0
+    return pos * edge.getLength() / geo_len
 
 
 def signal_programs_xml(net, tls_edits, path):
@@ -515,6 +781,18 @@ def _warnings(out):
 
 def lonlat_to_xy(net, lat, lon):
     return net.convertLonLat2XY(lon, lat)
+
+
+def nearest_edge(net, lat, lon, radius=40):
+    """(edge id, distance m) of the road closest to a map point, or (None, None)."""
+    x, y = net.convertLonLat2XY(lon, lat)
+    best = (None, None)
+    for e, d in net.getNeighboringEdges(x, y, radius):
+        if e.getFunction() == "internal":
+            continue
+        if best[1] is None or d < best[1]:
+            best = (e.getID(), d)
+    return best
 
 
 def nearest_nodes(net, lat, lon, radius=30):
