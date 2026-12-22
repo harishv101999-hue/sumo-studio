@@ -9,11 +9,11 @@ Steps in the app: **1 Project → 2 Network → 3 Demand → 4 Scenarios → 5 R
 | Step | What you do | What the app does |
 |---|---|---|
 | 1 Project | Name, simulation window, analysis hour, seeds, vehicle and driver table | Saves settings; Indian mixed-traffic defaults for 9 classes (sizes, PCU per IRC:106, headway, lane discipline, red-light and give-way behaviour) |
-| 2 Network | Draw the area on the map, or upload a QGIS layer (.gpkg, .geojson, zipped .shp), or a .net.xml | Builds the SUMO network (netconvert, left-hand traffic); edit lanes, speeds, closures, new links, junction control and signal timings; download/upload .net.xml for netedit |
+| 2 Network | Draw the area on the map, or upload a QGIS layer (.gpkg, .geojson, zipped .shp), an .osm file or a .net.xml | Builds the SUMO network (netconvert, left-hand traffic); edit lanes, speeds, closures, new links, junction control; move nodes, reshape roads with bend points, join nodes into one junction, split a road; signal timings or police (manual) control; download/upload .net.xml for netedit |
 | 3 Demand | Upload the 15-min classified count Excels, place each junction, map each movement to its arms | Reads TMC and tube counts; SUMO routeSampler picks routes between the network boundaries so all junction counts are matched together (count-based OD); shows GEH and R²; fixed routes (shuttles, buses with stops) |
 | 4 Scenarios | Add scenarios | Demand growth %, new development trips, road widening, new link or closure (also one-way), signal timing, special events (extra trips + closures + shuttles); parts combine |
 | 5 Run | Pick scenarios | Runs each scenario with several seeds in the background (2 at a time) |
-| 6 Results | Pick a scenario | Network totals (VKT, VHT, speed, delay, unfinished trips, teleports), junction and approach delay, queue, LOS, V/C, link volumes, speed, V/C, GEH after simulation, fixed-route travel times; differences against base; maps; one Excel workbook |
+| 6 Results | Pick a scenario | Network totals (VKT, VHT, speed, delay, unfinished trips, teleports), junction and approach delay, queue, LOS, V/C, link volumes, speed, V/C, GEH after simulation, fixed-route travel times, police stage greens; differences against base; maps; one Excel workbook; frame-by-frame recording (zip of PNG frames + MP4) |
 
 ## Put it on Streamlit Community Cloud (free)
 
@@ -72,6 +72,21 @@ The browser opens at http://localhost:8501. Runs are then limited only by your P
   that start or end on a closed road are dropped (the Run log gives the count). For new links or widening, set a
   re-routing share in the scenario so drivers can find the new road.
 
+## Police control (traffic officer)
+
+In step 2 → Signals (or a scenario's signal section) choose *Police control* for a signal and start from a sample:
+arms one by one (rotation), main road together then side arms, longest queue next, or main road priority. The officer
+serves stages in turn, holds green until the served arm's queue has cleared (or the maximum green), never shorter
+than the minimum green, with amber and all-red between stages, free left turns, and no arm waiting longer than the
+longest wait. Edit the stages (arms by edge id) and times to what you see at the junction. The run uses TraCI for
+these junctions; Results → Police control shows the green each stage got.
+
+## Recordings
+
+Every run saves the simulation state every 15 minutes (seed 1). Results → Recording re-simulates a window you pick
+(start, length, frame step, area, background, colour by class or speed) and gives a zip of PNG frames and an MP4.
+Signal lights are drawn at the stop lines. sumo-gui cannot run on the cloud, so frames are drawn by the app.
+
 ## Folder layout
 
 ```
@@ -79,8 +94,11 @@ streamlit_app.py     the app (screens)
 sumoapp/
   env.py             finds SUMO (pip package eclipse-sumo)
   vtypes.py          vehicle classes and driver behaviour, PCU
+  data/              Indian urban speed defaults for OSM roads
   tmc.py             reads count Excels (survey layout, template, or any table with column mapping)
-  network.py         OSM / QGIS / net.xml import, edits, signal programs
+  network.py         OSM / QGIS / net.xml import, edits (incl. move/reshape/join/split), signal programs
+  police.py          police (manual) signal control through TraCI, samples, stage log
+  recording.py       frame-by-frame drawing of a re-simulated window, zip and MP4
   mapping.py         junction arms and movement mapping
   demand.py          candidate routes, routeSampler, fit (GEH, R²)
   scenarios.py       scenario parts and scenario inputs

@@ -318,15 +318,35 @@ def net_build(p):
                 with st.spinner("Downloading OpenStreetMap roads and building the network..."):
                     try:
                         osm = p.path("net", "area.osm.xml")
-                        url = network.fetch_osm(bnd, osm, network.ROAD_LEVELS[lv], polygon=poly)
-                        w = network.build_from_osm(osm, p.source_net, bounds=bnd, lefthand=p.cfg["lefthand"],
+                        bar = st.progress(0.0, text="Downloading map data")
+                        files, url = network.fetch_osm(bnd, osm, network.ROAD_LEVELS[lv], polygon=poly,
+                                                       progress=lambda f: bar.progress(f, text="Downloading map data"))
+                        w = network.build_from_osm(files, p.source_net, bounds=bnd, polygon=poly, lefthand=p.cfg["lefthand"],
                                                    join_dist=join, guess_signals=guess, log=p.path("net", "netconvert.log"))
                         p.cfg["area"] = {"polygon": poly, "bounds": bnd, "center": [(bnd[0] + bnd[2]) / 2, (bnd[1] + bnd[3]) / 2]}
                         _after_new_net(p, "osm")
-                        st.success("Network built from %s. %s" % (url.split("/")[2], network.stats(p.net())))
+                        st.success("Network built from %s. %s" % (url, network.stats(p.net())))
                         if w:
                             with st.expander("netconvert warnings (%d)" % len(w)):
                                 st.code("\n".join(w))
+                    except Exception as exc:
+                        st.error(str(exc))
+        with st.expander("Map servers busy? Upload an .osm file instead"):
+            st.caption("Export the area from openstreetmap.org (Export button) or overpass-turbo.eu, then upload the "
+                       ".osm file here. The roads setting above does not apply; all roads in the file are used.")
+            osm_up = st.file_uploader("OpenStreetMap file", type=["osm", "xml"], key="osm_up")
+            if osm_up is not None and st.button("Build network from this file"):
+                with st.spinner("Building the network..."):
+                    try:
+                        osm = p.path("net", "upload.osm.xml")
+                        with open(osm, "wb") as fh:
+                            fh.write(osm_up.getvalue())
+                        w = network.build_from_osm(osm, p.source_net, polygon=poly, lefthand=p.cfg["lefthand"],
+                                                   join_dist=join, guess_signals=guess, log=p.path("net", "netconvert.log"))
+                        b = network.bounds_latlon(network.read(p.source_net, programs=False))
+                        p.cfg["area"] = {"polygon": poly, "bounds": b, "center": [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]}
+                        _after_new_net(p, "osm")
+                        st.success("Network built from the uploaded file. %s" % network.stats(p.net()))
                     except Exception as exc:
                         st.error(str(exc))
     elif src.startswith("QGIS"):
@@ -395,12 +415,34 @@ def net_edit(p):
         cb = ("lanes", lambda v: ramp(v, 1, 4, reverse=True))
     else:
         cb = ("speed_kmh", lambda v: ramp(v, 20, 80, reverse=True))
-    out = net_map(net, color_by=cb, key="edit_map")
+    show_nodes = st.checkbox("Show nodes on the map", value=False, help="Small dots with the node id on hover.")
+    pts = []
+    if show_nodes:
+        nt = network.node_table(net)
+        if len(nt) > 1500:
+            nt = nt[(nt["in"] + nt["out"]) > 2]
+        pts = [{"lat": r.lat, "lon": r.lon, "label": "node %s (%s)" % (r.node, r.type), "color": "#222222", "r": 3}
+               for r in nt.itertuples()]
+    bend = st.session_state.get("bend_points", [])
+    pts += [{"lat": a, "lon": b, "label": "bend point %d" % (i + 1), "color": "#ff00aa", "r": 5} for i, (a, b) in enumerate(bend)]
+    out = net_map(net, color_by=cb, key="edit_map", points=pts)
     if out and out.get("last_clicked"):
-        lc = out["last_clicked"]
-        near = network.nearest_nodes(net, lc["lat"], lc["lng"], 60)[:5]
-        st.caption("Clicked %.6f, %.6f. Nearest nodes: %s" % (lc["lat"], lc["lng"], ", ".join("%s (%.0f m)" % (n, d) for d, n in near)))
-        st.session_state["last_click"] = (lc["lat"], lc["lng"])
+        lc = (out["last_clicked"]["lat"], out["last_clicked"]["lng"])
+        clicks = st.session_state.setdefault("clicks", [])
+        if not clicks or clicks[-1] != lc:
+            clicks.append(lc)
+            del clicks[:-10]
+            if st.session_state.get("collect_bends"):
+                st.session_state.setdefault("bend_points", []).append(lc)
+                st.rerun()
+        st.session_state["last_click"] = lc
+        near = network.nearest_nodes(net, lc[0], lc[1], 60)[:5]
+        ne, nd = network.nearest_edge(net, lc[0], lc[1])
+        st.caption("Clicked %.6f, %.6f. Nearest nodes: %s. Nearest road: %s"
+                   % (lc[0], lc[1], ", ".join("%s (%.0f m)" % (n, d) for d, n in near) or "none within 60 m",
+                      ("%s (%.0f m)" % (ne, nd)) if ne else "none within 40 m"))
+    with st.expander("Move, reshape, join or split (node and shape editing)"):
+        node_shape_tools(p, net)
 
     st.subheader("Roads")
     et = network.edge_table(net)
@@ -451,6 +493,76 @@ def net_edit(p):
             _save_base_edits(p, 0)
     else:
         st.caption("No edits yet.")
+
+
+def node_shape_tools(p, net):
+    clicks = st.session_state.get("clicks", [])
+    tool = st.radio("Tool", ["Move a node", "Reshape a road", "Join nodes into one junction", "Split a road"],
+                    horizontal=True, key="ns_tool")
+    nodes = sorted(n.getID() for n in net.getNodes())
+    edges = sorted(e.getID() for e in net.getEdges() if e.getFunction() != "internal")
+
+    def near_node(c):
+        nn = network.nearest_nodes(net, c[0], c[1], 80) if c else []
+        return nn[0][1] if nn else None
+
+    def ll_inputs(prefix, c):
+        a, b = st.columns(2)
+        lat = a.number_input("Latitude", value=float(c[0]) if c else 0.0, format="%.6f", key=prefix + "_lat")
+        lon = b.number_input("Longitude", value=float(c[1]) if c else 0.0, format="%.6f", key=prefix + "_lon")
+        return lat, lon
+    if tool == "Move a node":
+        st.caption("Click the node on the map, then click where it should go. The form fills in from your last two "
+                   "clicks; you can also type the values.")
+        guess = near_node(clicks[-2]) if len(clicks) >= 2 else None
+        nid = st.selectbox("Node", nodes, index=nodes.index(guess) if guess in nodes else 0, key="mv_node")
+        lat, lon = ll_inputs("mv", clicks[-1] if clicks else None)
+        if st.button("Move node"):
+            p.cfg["base_edits"].append({"kind": "move_node", "node": nid, "lat": lat, "lon": lon})
+            _save_base_edits(p, 1)
+    elif tool == "Reshape a road":
+        st.caption("Pick the road, press Start, then click the bend points on the map in order from the road's start "
+                   "to its end. Both directions get the same shape unless you untick it.")
+        guess = network.nearest_edge(net, *clicks[-1])[0] if clicks else None
+        eid = st.selectbox("Road (edge)", edges, index=edges.index(guess) if guess in edges else 0, key="sh_edge")
+        both = st.checkbox("Also the opposite direction", True, key="sh_both")
+        c1, c2, c3 = st.columns(3)
+        if c1.button("Start collecting bend points"):
+            st.session_state["collect_bends"] = True
+            st.session_state["bend_points"] = []
+            st.rerun()
+        if c2.button("Clear points"):
+            st.session_state["bend_points"] = []
+            st.rerun()
+        bp = st.session_state.get("bend_points", [])
+        st.write("Bend points: %d%s" % (len(bp), " (collecting: click the map)" if st.session_state.get("collect_bends") else ""))
+        if c3.button("Apply shape", disabled=not bp):
+            p.cfg["base_edits"].append({"kind": "edge_shape", "edge": eid, "points": [list(x) for x in bp], "both": both})
+            st.session_state["collect_bends"] = False
+            st.session_state["bend_points"] = []
+            _save_base_edits(p, 1)
+    elif tool == "Join nodes into one junction":
+        st.caption("For junctions drawn as several nodes (dual carriageways, staggered arms). Nodes must be within 80 m. "
+                   "Connections and the signal plan at the new junction are recomputed.")
+        c = clicks[-1] if clicks else None
+        guess = [n for d, n in network.nearest_nodes(net, c[0], c[1], 40)] if c else []
+        sel = st.multiselect("Nodes to join", nodes, default=[g for g in guess if g in nodes], key="jn_nodes")
+        if st.button("Join nodes", disabled=len(sel) < 2):
+            p.cfg["base_edits"].append({"kind": "join_nodes", "nodes": sel})
+            _save_base_edits(p, 1)
+    else:
+        st.caption("Click the road where a new access or junction should be. A new node is made there and the road is "
+                   "cut in two (the second part gets the id with _b). Re-check the movement mapping if the road is "
+                   "an arm of a counted junction.")
+        c = clicks[-1] if clicks else None
+        guess = network.nearest_edge(net, *c)[0] if c else None
+        eid = st.selectbox("Road (edge)", edges, index=edges.index(guess) if guess in edges else 0, key="sp_edge")
+        lat, lon = ll_inputs("sp", c)
+        nid = st.text_input("New node id", "split%d" % (len(p.cfg.get("base_edits", [])) + 1), key="sp_id")
+        both = st.checkbox("Also the opposite direction", True, key="sp_both")
+        if st.button("Split road"):
+            p.cfg["base_edits"].append({"kind": "split_edge", "edge": eid, "lat": lat, "lon": lon, "node": nid, "both": both})
+            _save_base_edits(p, 1)
 
 
 def _save_base_edits(p, n):
@@ -504,14 +616,15 @@ def add_link_form(p, net, where, scen=None):
             st.success("Added to the scenario.")
 
 
-def tls_editor(p, net, store, key):
+def tls_editor(p, net, store, key, tid=None):
     """Edit signal phases; store = dict tls id -> {"phases": [...]}"""
     progs = network.tls_programs(net)
     if not progs:
         st.info("No signals in this network. Set junction control to traffic_light first (View and edit).")
         return False
-    tid = st.selectbox("Signal", sorted(progs), key="tls_sel_" + key,
-                       format_func=lambda t: "%s (%d phases, cycle %.0f s)" % (t, len(progs[t]["phases"]), sum(x[0] for x in progs[t]["phases"])))
+    if tid is None:
+        tid = st.selectbox("Signal", sorted(progs), key="tls_sel_" + key,
+                           format_func=lambda t: "%s (%d phases, cycle %.0f s)" % (t, len(progs[t]["phases"]), sum(x[0] for x in progs[t]["phases"])))
     cur = store.get(tid, {}).get("phases") or [[d, s] for d, s, _ in progs[tid]["phases"]]
     df = pd.DataFrame(cur, columns=["duration_s", "state"])
     st.caption("State letters per link: G/g green (priority / give way), y amber, r red. Link order:")
@@ -541,9 +654,143 @@ def tls_editor(p, net, store, key):
     return False
 
 
+def signal_panel(p, net, tls_store, police_store, key, scenario=False):
+    """Pick a signal, then fixed timing or police control for it."""
+    progs = network.tls_programs(net)
+    if not progs:
+        st.info("No signals in this network. Set junction control to traffic_light first (View and edit).")
+        return
+    base_pol = p.cfg.get("base_police") or {}
+
+    def mode_of(t):
+        if t in police_store:
+            return "police" if police_store[t].get("enabled", True) else "fixed"
+        if scenario:
+            return "base"
+        return "fixed"
+
+    def lab(t):
+        m = mode_of(t)
+        tag = {"police": "police control", "fixed": "fixed timing", "base": "as base (%s)" % (
+            "police" if base_pol.get(t, {}).get("enabled") else "fixed")}[m]
+        return "%s (%s)" % (t, tag)
+    tid = st.selectbox("Signal", sorted(progs), key="sig_sel_" + key, format_func=lab)
+    opts = (["Same as base"] if scenario else []) + ["Fixed timing (signal plan)", "Police control (traffic officer)"]
+    cur = {"base": 0, "fixed": 1 if scenario else 0, "police": 2 if scenario else 1}[mode_of(tid)]
+    choice = st.radio("Control", opts, index=cur, horizontal=True, key="sig_mode_" + key + tid)
+    if choice == "Same as base":
+        if tid in police_store:
+            police_store.pop(tid)
+            p.save()
+        st.caption("This signal runs as in the base network.")
+    elif choice.startswith("Fixed"):
+        if police_store.get(tid, {}).get("enabled", False) or (scenario and base_pol.get(tid, {}).get("enabled")
+                                                               and tid not in police_store):
+            if st.button("Use fixed timing here", key="sig_fix_" + key + tid):
+                if scenario:
+                    police_store[tid] = {"enabled": False}
+                else:
+                    police_store.pop(tid, None)
+                p.save()
+                st.rerun()
+        tls_editor(p, net, tls_store, key, tid=tid)
+    else:
+        police_editor(p, net, tid, police_store, key)
+
+
+def police_editor(p, net, tid, store, key):
+    from sumoapp import police
+    with st.expander("How police control works in the model (assumptions)"):
+        st.markdown(POLICE_HELP)
+    c1, c2 = st.columns([2, 1])
+    tpl = c1.selectbox("Sample sequence", list(police.TEMPLATES), format_func=lambda k: police.TEMPLATE_LABELS[k],
+                       key="pol_tpl_" + key + tid)
+    c1.caption(police.TEMPLATES[tpl])
+    cfg = store.get(tid)
+    if cfg is None or not cfg.get("enabled", True) or not cfg.get("stages"):
+        if c2.button("Use this sample", type="primary", key="pol_load_" + key + tid):
+            store[tid] = police.make_config(net, tid, tpl)
+            store[tid]["enabled"] = True
+            p.save()
+            st.rerun()
+        st.info("Pick a sample sequence and press Use this sample. You can then edit the stages and times.")
+        return
+    if c2.button("Replace with this sample", key="pol_repl_" + key + tid):
+        store[tid] = police.make_config(net, tid, tpl)
+        store[tid]["enabled"] = True
+        p.save()
+        st.rerun()
+    apps = police.approaches(net, tid)
+    st.write("Arms at this signal: " + " · ".join(a["label"] for a in apps))
+    modes = {"order": "Fixed order (rotation)", "longest": "Longest queue next", "priority": "Main road priority (first stage = main road)"}
+    m1, m2, m3, m4 = st.columns(4)
+    cfg["mode"] = m1.selectbox("Officer's rule", list(modes), index=list(modes).index(cfg.get("mode", "order")),
+                               format_func=modes.get, key="pol_mode_" + key + tid)
+    cfg["clear_queue_m"] = m2.number_input("Queue counted as cleared (m)", 0.0, 200.0, float(cfg.get("clear_queue_m", 15)),
+                                           key="pol_clr_" + key + tid)
+    cfg["trigger_m"] = m3.number_input("Side-arm queue that gets green (m)", 0.0, 500.0, float(cfg.get("trigger_m", 60)),
+                                       key="pol_trg_" + key + tid, help="Main road priority only.")
+    cfg["max_wait"] = m4.number_input("Longest wait for any arm (s)", 30.0, 600.0, float(cfg.get("max_wait", 180)),
+                                      key="pol_mw_" + key + tid)
+    n1, n2, n3, n4 = st.columns(4)
+    cfg["amber"] = n1.number_input("Amber (s)", 0.0, 10.0, float(cfg.get("amber", 3)), key="pol_am_" + key + tid)
+    cfg["all_red"] = n2.number_input("All-red (s)", 0.0, 10.0, float(cfg.get("all_red", 2)), key="pol_ar_" + key + tid)
+    cfg["space_per_veh_m"] = n3.number_input("Queue space per vehicle (m)", 2.0, 12.0, float(cfg.get("space_per_veh_m", 5.5)),
+                                             key="pol_sp_" + key + tid)
+    cfg["free_left"] = n4.checkbox("Free left turns", bool(cfg.get("free_left", True)), key="pol_fl_" + key + tid)
+    st.write("Stages in the order the officer serves them (fixed-order rule). Arms: edge ids separated by commas.")
+    df = pd.DataFrame([{"stage": s_.get("name", ""), "arms (edge ids)": ", ".join(s_.get("edges", [])),
+                        "min green (s)": s_.get("min_green", 10), "max green (s)": s_.get("max_green", 60)}
+                       for s_ in cfg.get("stages", [])])
+    ed = st.data_editor(df, num_rows="dynamic", width="stretch", key="pol_st_" + key + tid)
+    seq = " → ".join("%s (%s-%s s)" % (r["stage"], r["min green (s)"], r["max green (s)"]) for _, r in ed.iterrows())
+    st.caption("Sequence: %s, with %.0f s amber and %.0f s all-red between stages." % (seq, cfg["amber"], cfg["all_red"]))
+    b1, b2 = st.columns(2)
+    if b1.button("Save police control", type="primary", key="pol_save_" + key + tid):
+        valid = {a["edge"] for a in apps}
+        stages, bad = [], []
+        for _, r in ed.iterrows():
+            es = [e.strip() for e in str(r["arms (edge ids)"] or "").split(",") if e.strip()]
+            bad += [e for e in es if e not in valid]
+            if es:
+                stages.append({"name": str(r["stage"] or "Stage %d" % (len(stages) + 1)), "edges": es,
+                               "min_green": float(r["min green (s)"] or 10), "max_green": float(r["max green (s)"] or 60)})
+        if bad:
+            st.error("These are not arms of this signal: %s" % ", ".join(bad))
+        elif not stages:
+            st.error("Add at least one stage.")
+        else:
+            cfg["stages"] = stages
+            cfg["enabled"] = True
+            p.save()
+            st.success("Saved. The officer controls %s in every run that uses this setting." % tid)
+    if b2.button("Remove police control", key="pol_rm_" + key + tid):
+        store.pop(tid, None)
+        p.save()
+        st.rerun()
+
+
+POLICE_HELP = """
+* The officer serves **stages** one after another. A stage is one or more arms that get green together;
+  amber and then all-red follow before the next stage.
+* The officer **watches the queue** on the arm being served and stops it when the queue has cleared
+  (shorter than *queue counted as cleared*) or at the **maximum green**, never before the **minimum green**.
+* **Rules:** *fixed order* serves the stages in turn and skips an arm with nobody waiting; *longest queue next*
+  serves the arm with the longest queue; *main road priority* keeps the first stage (main road) green until a side
+  arm's queue reaches the trigger length, or the main road reaches its maximum green.
+* No arm waits longer than *longest wait*: it is served next whatever the rule.
+* **Free left turns** (kerb side) move in every stage, giving way.
+* With two arms in one stage (main road both directions), right turns and U-turns give way to oncoming traffic.
+* Queue = stopped vehicles on the arm's approach lanes x the space per vehicle, checked every second.
+* The signal plan of the network is not used at a police-controlled junction. Results include a table of how
+  long each stage was served (mean green, cycles per hour).
+* The samples are starting points. Watch the junction (or a video) and set the order and the times you see.
+"""
+
+
 def net_signals(p):
-    st.caption("Base timings apply to every scenario. Scenario timings are set in step 4.")
-    tls_editor(p, p.net(), p.cfg.setdefault("base_tls", {}), "base")
+    st.caption("Base settings apply to every scenario. Scenario changes are set in step 4.")
+    signal_panel(p, p.net(), p.cfg.setdefault("base_tls", {}), p.cfg.setdefault("base_police", {}), "base")
 
 
 def net_io(p):
@@ -918,8 +1165,8 @@ def page_scenarios():
         scen_net_editor(p, net, s, sel)
     with st.expander("New link", expanded=t == "links"):
         add_link_form(p, net, "scen_" + sel, scen=s)
-    with st.expander("Signal timing", expanded=t == "signals"):
-        tls_editor(p, net, s.setdefault("tls", {}), "scen_" + sel)
+    with st.expander("Signal timing and police control", expanded=t == "signals"):
+        signal_panel(p, net, s.setdefault("tls", {}), s.setdefault("police", {}), "scen_" + sel, scenario=True)
     with st.expander("Fixed routes (shuttles, buses)", expanded=t == "event"):
         fixed_routes_editor(p, net, s.setdefault("fixed_routes", []), "scen_" + sel)
     with st.expander("Routing", expanded=t == "links"):
@@ -1112,7 +1359,8 @@ def page_results():
     if os.path.exists(xl):
         with open(xl, "rb") as fh:
             st.download_button("⬇ Download results Excel", fh.read(), file_name=project.safe(p.cfg["name"]) + "_results.xlsx")
-    tabs = st.tabs(["Network", "Junctions", "Links and map", "Calibration (GEH)", "Fixed routes and extra demand", "Over time"])
+    tabs = st.tabs(["Network", "Junctions", "Links and map", "Calibration (GEH)", "Fixed routes and extra demand",
+                    "Over time", "Police control", "Recording"])
     same = scen_name == base_name
     with tabs[0]:
         nt = B["network"][["measure", "unit", "value"]].rename(columns={"value": base_name})
@@ -1205,6 +1453,113 @@ def page_results():
         for y, title in (("running", "Vehicles in the network"), ("waiting", "Vehicles waiting to enter"),
                          ("mean_speed_kmh", "Mean speed (km/h)")):
             st.plotly_chart(px.line(tl, x="clock", y=y, color="scenario", title=title), width="stretch")
+    with tabs[6]:
+        shown = False
+        for nm_, R in ((base_name, B), (scen_name, S)):
+            t = R.get("police")
+            if t is not None and len(t):
+                st.subheader(nm_)
+                st.caption("How the officer served each stage in the analysis period (mean over seeds).")
+                st.dataframe(results.round_df(t), width="stretch", hide_index=True)
+                shown = True
+            if same:
+                break
+        if not shown:
+            st.caption("No police-controlled signals in these runs. Set them in step 2 (Signals) or in a scenario.")
+    with tabs[7]:
+        recording_tab(p, avail, scen_name)
+
+
+def recording_tab(p, avail, default):
+    from sumoapp import recording
+    st.caption("Makes a frame-by-frame recording (PNG pictures in a zip, plus an MP4 video) of part of a run. The app "
+               "re-simulates the chosen window from a state saved during the run (seed 1), so the main results are "
+               "not touched. Keep windows short: a 10-minute window at 1 frame per second is 600 pictures.")
+    c1, c2, c3 = st.columns(3)
+    name = c1.selectbox("Scenario", avail, index=avail.index(default) if default in avail else 0, key="rec_scen")
+    rd = p.run_dir(name, 1)
+    states = run.saved_states(rd)
+    if not states:
+        st.info("This run has no saved states. Runs made with this version save one every 15 minutes; run the scenario again.")
+        return
+    t0 = c2.selectbox("Start at", list(states), format_func=lambda t: hhmm(t / 60), key="rec_t0")
+    dur = c3.number_input("Length (minutes)", 1, 30, 5, key="rec_dur")
+    d1, d2, d3 = st.columns(3)
+    step = d1.selectbox("Frame every (simulated seconds)", [0.5, 1.0, 2.0, 5.0], index=1, key="rec_step")
+    fps = d2.number_input("Video frames per second", 1, 60, 10, key="rec_fps",
+                          help="With 1 frame per simulated second, 10 fps plays at 10 times real speed.")
+    size = d3.selectbox("Picture size", ["1280x720", "1920x1080", "960x540"], key="rec_size")
+    e1, e2, e3 = st.columns(3)
+    J = p.cfg.get("junctions", {})
+    area_opts = ["Whole network"] + ["Around %s" % j for j in J] + (["Around the last map click"] if st.session_state.get("last_click") else [])
+    area = e1.selectbox("Area", area_opts, key="rec_area")
+    rad = e2.number_input("Radius around the point (m)", 50, 3000, 250, key="rec_rad")
+    bg = e3.selectbox("Background", ["network", "satellite", "map"], key="rec_bg",
+                      format_func={"network": "Roads only", "satellite": "Satellite", "map": "Street map"}.get)
+    colour = st.radio("Colour vehicles by", ["class", "speed"], horizontal=True, key="rec_col")
+    nframes = int(dur * 60 / step)
+    st.write("%d frames, about %.0f s of video." % (nframes, nframes / fps))
+    if nframes > 2000:
+        st.warning("That is a lot of pictures for the free cloud; the app makes the first 2,000.")
+    if st.button("Make recording", type="primary"):
+        bbox = None
+        if area != "Whole network":
+            if area.startswith("Around the last"):
+                lat, lon = st.session_state["last_click"]
+            else:
+                jd = J[area[len("Around "):]]
+                lat, lon = jd["lat"], jd["lon"]
+            import math as _m
+            dlat = rad / 110540.0
+            dlon = rad / (111320.0 * _m.cos(_m.radians(lat)))
+            bbox = (lat - dlat, lon - dlon, lat + dlat, lon + dlon)
+        rec_dir = p.path("recordings", project.safe(name) + "_%d" % int(t0))
+        import shutil as _sh
+        if os.path.isdir(rec_dir):
+            _sh.rmtree(rec_dir)
+        bar = st.progress(0.0, text="Re-simulating the window")
+        try:
+            ro = p.cfg["run"]
+            scen = p.scenario(name) or {}
+            opts = {k: ro[k] for k in ("step_length", "lateral_resolution", "time_to_teleport")}
+            opts["rerouting"] = ro.get("rerouting", 0.0) if scen.get("rerouting") in (None, "") else scen["rerouting"]
+            fcd = run.record(p.scen_dir(name), rd, rec_dir, float(t0), dur * 60.0, float(step), opts, bbox_latlon=bbox)
+            bar.progress(0.15, text="Drawing frames")
+            from sumoapp import network as nw
+            net = nw.read(os.path.join(p.scen_dir(name), "net.net.xml"))
+            w, h = [int(x) for x in size.split("x")]
+            paths = recording.render(fcd, net, os.path.join(rec_dir, "frames"), p.class_table(), bbox_latlon=bbox,
+                                     size=(w, h), colour_by=colour, background=bg,
+                                     title="%s  |  %s" % (p.cfg["name"], name),
+                                     tls_path=os.path.join(rec_dir, "tls_states.xml"),
+                                     progress=lambda f: bar.progress(0.15 + 0.7 * f, text="Drawing frames"))
+            bar.progress(0.88, text="Making the video and the zip")
+            mp4 = recording.make_mp4(os.path.join(rec_dir, "frames"), os.path.join(rec_dir, "recording.mp4"), fps=int(fps))
+            readme = ("SUMO Studio recording\nProject: %s\nScenario: %s (seed 1)\nWindow: %s for %d min, one frame every %s s\n"
+                      "Frames are numbered in time order (frame_00000.png ...). To make a video yourself: import the "
+                      "pictures as an image sequence in Clipchamp, PowerPoint or any video editor, or run\n"
+                      "ffmpeg -framerate %d -i frames/frame_%%05d.png -pix_fmt yuv420p video.mp4\n"
+                      % (p.cfg["name"], name, hhmm(t0 / 60), dur, step, fps))
+            recording.zip_frames(paths, os.path.join(rec_dir, "frames.zip"), readme)
+            bar.progress(1.0, text="Done")
+            st.session_state["rec_last"] = rec_dir
+        except Exception as exc:
+            st.error(str(exc))
+    rec_dir = st.session_state.get("rec_last")
+    if rec_dir and os.path.isdir(rec_dir):
+        frames = sorted(f for f in os.listdir(os.path.join(rec_dir, "frames")) if f.endswith(".png"))
+        if frames:
+            st.image(os.path.join(rec_dir, "frames", frames[len(frames) // 2]), caption="Middle frame")
+        if os.path.exists(os.path.join(rec_dir, "recording.mp4")):
+            st.video(os.path.join(rec_dir, "recording.mp4"))
+            with open(os.path.join(rec_dir, "recording.mp4"), "rb") as fh:
+                st.download_button("Download video (MP4)", fh.read(), file_name=os.path.basename(rec_dir) + ".mp4")
+        if os.path.exists(os.path.join(rec_dir, "frames.zip")):
+            with open(os.path.join(rec_dir, "frames.zip"), "rb") as fh:
+                st.download_button("Download frames (zip of PNG pictures)", fh.read(),
+                                   file_name=os.path.basename(rec_dir) + "_frames.zip", mime="application/zip")
+        if bg != "network" and frames:
+            st.caption("If the background is plain grey, the map tiles could not be downloaded; the roads are drawn instead.")
 
 
 # =============================================================================== main
