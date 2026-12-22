@@ -1,6 +1,7 @@
 # SUMO (simulator, netconvert, duarouter, tools such as routeSampler) as a pip package
 eclipse-sumo==1.29.0.1
 sumolib==1.29.0
+traci==1.29.0
 streamlit>=1.40
 streamlit-folium>=0.22
 folium>=0.17
@@ -13,3 +14,6 @@ pyogrio>=0.9
 shapely>=2.0
 pyproj>=3.6
 requests>=2.31
+matplotlib>=3.8
+imageio-ffmpeg>=0.5
+rtree>=1.2
