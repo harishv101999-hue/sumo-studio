@@ -1,0 +1,9 @@
+libgl1
+libglx0
+libx11-6
+libxext6
+libxrender1
+libxcb1
+libatomic1
+libbsd0
+libexpat1
