@@ -16,6 +16,35 @@ import streamlit as st
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 
+
+
+def _reload_changed_modules():
+    """When the app's code is updated on the server, Streamlit runs the new streamlit_app.py but keeps the
+    sumoapp modules it loaded before, so a new function there looks missing (AttributeError). Reload any
+    sumoapp module whose file changed since it was loaded, helpers before the modules that use them."""
+    import importlib
+    import sys
+    import sumoapp
+    base = os.path.dirname(os.path.abspath(sumoapp.__file__))
+    order = ["env", "vtypes", "tmc", "mapping", "network", "mapedit", "laneview", "police", "recording",
+             "project", "demand", "scenarios", "run", "results", "jobs"]
+    seen = getattr(sumoapp, "_file_mtimes", None)
+    if seen is None:
+        seen = sumoapp._file_mtimes = {}
+    stale = False
+    for name in order:
+        f = os.path.join(base, name + ".py")
+        mod = sys.modules.get("sumoapp." + name)
+        if not os.path.exists(f):
+            continue
+        mt = os.path.getmtime(f)
+        if mod is not None and (stale or seen.get(name) != mt):
+            importlib.reload(mod)
+            stale = True      # modules after a reloaded one may hold references to it: reload them too
+        seen[name] = mt
+
+
+_reload_changed_modules()
 from sumoapp import (demand, env, jobs, mapping, network, project, results, run, scenarios, tmc, vtypes)
 
 st.set_page_config(page_title="SUMO Studio", page_icon="🚦", layout="wide")
