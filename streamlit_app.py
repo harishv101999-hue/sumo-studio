@@ -410,14 +410,14 @@ EDIT_HOWTO = """
 **How to edit the network**
 1. **Click a road or a junction** on the top map. It turns pink and its settings open below.
 2. **Change its numbers** (lanes, speed, closure, or signal type) in the boxes and press its Save button.
-3. **To move or bend it, use the lower map.** It is already in drag mode:
-   - **orange square** = a junction. Drag it to move the junction.
-   - **white squares** along the pink road = bend points. Drag one to bend the road. Click one to remove it.
-   - **faint white squares** halfway between two points: drag one to add a new bend there.
-     A straight road has one of these in its middle.
-4. Press **Save** at the top left of the lower map, then **Apply shape changes** under it.
+3. **To move or bend it, use the lower map:**
+   - **orange square** = a junction. Drag it to move the junction; its roads follow.
+   - **white square** = a bend in the road. Drag it to move the bend. Click it to remove it.
+   - **click anywhere on the pink road** (where there is no square) to add a new bend there, then drag it.
+   - **Undo** (top left of the map) takes back the last change, as many times as you need.
+4. Press **Apply shape changes** under the map.
 
-Every change is listed at the bottom of the page, where you can undo it.
+Every change is listed at the bottom of the page, where you can undo it too.
 """
 
 
@@ -560,30 +560,79 @@ def shape_editor(p, net, sel, key):
     # "edit" must be an options object: with edit=True Leaflet.draw never makes the bend-point squares
     draw = Draw(feature_group=fg, draw_options={k: False for k in ("polyline", "polygon", "rectangle", "circle",
                                                                     "circlemarker", "marker")},
-                edit_options={"edit": {"selectedPathOptions": {"maintainColor": True, "dashArray": "10, 8"}},
+                edit_options={"edit": {"selectedPathOptions": {"maintainColor": True, "dashArray": None, "opacity": 0.9}},
                               "remove": False},
                 show_geometry_on_click=False)
     draw.add_to(m)
 
     class LinkedEdit(MacroElement):
-        """Start the map in drag mode (and go back into it after Save or Cancel). A junction is moved with its
-        orange square only: the road ends follow it, and the white squares at the road ends are hidden."""
-        _template = Template("""{% macro script(this, kwargs) %}
+        """Always in drag mode, with Leaflet.draw's own toolbar hidden. Junctions move with their orange square and
+        pull the road ends along; white squares only at bends; click the road to add a bend; click a white square
+        to remove it; Undo steps back. Every change is sent to the app at once (no Save button)."""
+        _template = Template("""{% macro header(this, kwargs) %}
+            <style>
+              .leaflet-draw, .leaflet-draw-tooltip { display: none !important; }
+              path.leaflet-interactive:focus { outline: none; }
+              .leaflet-editing-icon { width: 12px !important; height: 12px !important; margin-left: -6px !important;
+                                      margin-top: -6px !important; border: 2px solid #333 !important; border-radius: 2px; }
+              .sumo-undo a { width: auto !important; padding: 0 10px; font: bold 13px sans-serif; background: #fff; }
+              .sumo-undo a.off { color: #aaa; cursor: default; }
+            </style>
+        {% endmacro %}
+        {% macro script(this, kwargs) %}
             (function() {
                 var fg = {{ this.fg.get_name() }}, map = {{ this.map.get_name() }};
                 var h = {{ this.draw.get_name() }}._toolbars.edit._modes.edit.handler;
                 function lines() { var a = []; fg.eachLayer(function(l) { if (l instanceof L.Polyline) { a.push(l); } }); return a; }
-                function hideEnds() {
+                function nodes() { var a = []; fg.eachLayer(function(m) { if (m instanceof L.Marker && m.feature && m.feature.properties.kind === 'node') { a.push(m); } }); return a; }
+                function tidy() {   // hide the squares at road ends (the orange junction square is used) and the in-between ones
                     lines().forEach(function(l) {
                         if (!l.editing || !l.editing._verticesHandlers) { return; }
                         l.editing._verticesHandlers.forEach(function(v) {
                             var mk = v._markers || [];
-                            if (mk.length) { [mk[0], mk[mk.length - 1]].forEach(function(m) { if (m._icon) { m._icon.style.display = 'none'; } }); }
+                            mk.forEach(function(m, i) {
+                                if ((i === 0 || i === mk.length - 1) && m._icon) { m._icon.style.display = 'none'; }
+                                [m._middleLeft, m._middleRight].forEach(function(x) { if (x && x._icon) { x._icon.style.display = 'none'; } });
+                            });
                         });
                     });
                 }
-                fg.eachLayer(function(m) {
-                    if (!(m instanceof L.Marker) || !m.feature || m.feature.properties.kind !== 'node') { return; }
+                function refresh() { lines().forEach(function(l) { if (l.editing && l.editing.enabled()) { l.editing.updateMarkers(); } }); tidy(); }
+                function state() {
+                    return { l: lines().map(function(l) { return l.getLatLngs().map(function(p) { return [p.lat, p.lng]; }); }),
+                             n: nodes().map(function(m) { var p = m.getLatLng(); return [p.lat, p.lng]; }) };
+                }
+                var hist = [], undoBtn = null;
+                function send() { map.fire('draw:edited', { layers: fg }); }
+                function changed() { hist.push(state()); if (undoBtn) { undoBtn.className = hist.length > 1 ? '' : 'off'; } send(); }
+                function undo() {
+                    if (hist.length < 2) { return; }
+                    hist.pop();
+                    var s = hist[hist.length - 1];
+                    lines().forEach(function(l, i) {
+                        var a = l.getLatLngs();
+                        a.splice.apply(a, [0, a.length].concat(s.l[i].map(function(p) { return L.latLng(p[0], p[1]); })));
+                        l.redraw();
+                    });
+                    nodes().forEach(function(m, i) { m.setLatLng(s.n[i]); });
+                    refresh();
+                    undoBtn.className = hist.length > 1 ? '' : 'off';
+                    send();
+                }
+                // click on the road where there is no square: add a bend there
+                lines().forEach(function(l) {
+                    l.on('click', function(e) {
+                        L.DomEvent.stop(e);
+                        var a = l.getLatLngs(), p = map.latLngToLayerPoint(e.latlng), best = 1e18, at = 1;
+                        for (var i = 0; i < a.length - 1; i++) {
+                            var d = L.LineUtil.pointToSegmentDistance(p, map.latLngToLayerPoint(a[i]), map.latLngToLayerPoint(a[i + 1]));
+                            if (d < best) { best = d; at = i + 1; }
+                        }
+                        a.splice(at, 0, L.latLng(e.latlng.lat, e.latlng.lng));
+                        l.redraw(); refresh(); changed();
+                    });
+                });
+                nodes().forEach(function(m) {
                     var nid = m.feature.properties.node;
                     m.on('drag', function() {
                         var ll = m.getLatLng();
@@ -594,14 +643,22 @@ def shape_editor(p, net, sel, key):
                             if (ch) { l.redraw(); }
                         });
                     });
-                    m.on('dragend', function() {
-                        lines().forEach(function(l) { if (l.editing && l.editing.enabled()) { l.editing.updateMarkers(); } });
-                        hideEnds();
-                    });
+                    m.on('dragend', function() { refresh(); changed(); });
                 });
-                var on = function() { setTimeout(function() { if (!h.enabled()) { h.enable(); } hideEnds(); }, 50); };
-                map.on('draw:editstop', on);
-                on();
+                map.on('draw:editvertex', function() { setTimeout(function() { tidy(); changed(); }, 0); });
+                var Undo = L.Control.extend({
+                    options: { position: 'topleft' },
+                    onAdd: function() {
+                        var d = L.DomUtil.create('div', 'leaflet-bar sumo-undo');
+                        undoBtn = L.DomUtil.create('a', 'off', d);
+                        undoBtn.href = '#'; undoBtn.innerHTML = '&#8630; Undo'; undoBtn.title = 'Undo the last change on this map';
+                        L.DomEvent.on(undoBtn, 'click', function(e) { L.DomEvent.stop(e); undo(); });
+                        L.DomEvent.disableClickPropagation(d);
+                        return d;
+                    }
+                });
+                map.addControl(new Undo());
+                setTimeout(function() { if (!h.enabled()) { h.enable(); } tidy(); hist = [state()]; }, 50);
             })();
         {% endmacro %}""")
 
@@ -618,7 +675,7 @@ def shape_editor(p, net, sel, key):
     if edits:
         c2.write("Ready to apply: " + "; ".join(describe_edit(e) for e in edits))
     else:
-        c2.caption("No shape changes yet. Drag a square on the map, then press Save at the top left of the map.")
+        c2.caption("No shape changes yet. Drag a square, or click the pink road to add a bend.")
     if c1.button("Apply shape changes", type="primary", disabled=not edits, key="apply_" + key):
         p.cfg.setdefault("base_edits", []).extend(edits)
         st.session_state.pop("edit_drawings", None)
@@ -657,7 +714,8 @@ def road_panel(p, net, sel):
             _save_base_edits(p, len(edits))
         else:
             st.info("Nothing changed.")
-    st.markdown("**Shape:** drag the squares on the map below, press **Save** on the map, then **Apply shape changes**.")
+    st.markdown("**Shape:** drag a square to move it, **click the pink road** to add a bend, click a white square to "
+                "remove it, **Undo** on the map steps back. Then press **Apply shape changes**.")
     shape_editor(p, net, sel, "shape_" + e.getID())
     with st.expander("Cut this road in two where you clicked (for a new access road or junction)"):
         lat, lon = sel["click"]
@@ -684,7 +742,8 @@ def junction_panel(p, net, sel):
         _save_base_edits(p, 1)
     if typ == "traffic_light" and cur == typ:
         st.caption("Set its timings or police control in the Signals tab.")
-    st.markdown("**Position and the roads at it:** drag the orange square to move the junction, or the white squares to bend its roads. Press **Save** on the map, then **Apply shape changes**.")
+    st.markdown("**Position and the roads at it:** drag the orange square to move the junction (its roads follow), click a pink road to add a bend, "
+                "**Undo** on the map steps back. Then press **Apply shape changes**.")
     shape_editor(p, net, sel, "shape_node_" + n.getID())
     near = [x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 60) if x != n.getID()]
     with st.expander("Join with nearby junction nodes (one junction drawn as several)"):

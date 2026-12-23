@@ -15,6 +15,24 @@ def _dist_m(net, a, b):
     return math.hypot(xa - xb, ya - yb)
 
 
+def simplify(xy, tol=1.5):
+    """Douglas-Peucker: keep only the points that make a real bend (more than tol metres off the straight line)."""
+    if len(xy) <= 2:
+        return list(xy)
+    (x0, y0), (x1, y1) = xy[0], xy[-1]
+    dx, dy = x1 - x0, y1 - y0
+    seg = math.hypot(dx, dy)
+    best, idx = -1.0, 0
+    for i in range(1, len(xy) - 1):
+        px, py = xy[i]
+        d = abs(dy * (px - x0) - dx * (py - y0)) / seg if seg > 1e-9 else math.hypot(px - x0, py - y0)
+        if d > best:
+            best, idx = d, i
+    if best <= tol:
+        return [xy[0], xy[-1]]
+    return simplify(xy[:idx + 1], tol)[:-1] + simplify(xy[idx:], tol)
+
+
 def node_latlon(net, nid):
     lon, lat = net.convertXY2LonLat(*net.getNode(nid).getCoord())
     return [lat, lon]
@@ -82,7 +100,10 @@ def editable_items(net, sel):
                                      - {sel["id"]})
     lines = []
     for e, rev in pairs:
-        shp = [net.convertXY2LonLat(x, y) for x, y in e.getShape()]
+        # only real bends get a handle: near-straight and repeated points are dropped (under 1.5 m off line)
+        xy = [tuple(c[:2]) for c in e.getShape()]
+        xy = [c for i, c in enumerate(xy) if i == 0 or math.hypot(c[0] - xy[i - 1][0], c[1] - xy[i - 1][1]) > 0.3]
+        shp = [net.convertXY2LonLat(x, y) for x, y in simplify(xy)]
         coords = [[lat, lon] for lon, lat in shp]
         coords[0] = node_latlon(net, e.getFromNode().getID())
         coords[-1] = node_latlon(net, e.getToNode().getID())
