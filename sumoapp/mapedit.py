@@ -33,6 +33,27 @@ def simplify(xy, tol=1.5):
     return simplify(xy[:idx + 1], tol)[:-1] + simplify(xy[idx:], tol)
 
 
+def handles(xy, max_per_m=1 / 40.0, hard_max=15):
+    """The bend points to offer as drag handles: only real bends. OSM roads are often traced with a point
+    every few metres and a wobble of a metre or two, so the tolerance grows until there is at most about one
+    handle per 40 m (and never more than hard_max), and handles closer than 12 m are merged."""
+    if len(xy) <= 2:
+        return list(xy)
+    length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(xy, xy[1:]))
+    cap = max(1, min(hard_max, int(length * max_per_m)))
+    tol = 2.5
+    pts = simplify(xy, tol)
+    while len(pts) - 2 > cap and tol < 200:
+        tol *= 1.5
+        pts = simplify(xy, tol)
+    out = [pts[0]]
+    for q in pts[1:-1]:
+        if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) >= 12 and math.hypot(q[0] - pts[-1][0], q[1] - pts[-1][1]) >= 12:
+            out.append(q)
+    out.append(pts[-1])
+    return out
+
+
 def node_latlon(net, nid):
     lon, lat = net.convertXY2LonLat(*net.getNode(nid).getCoord())
     return [lat, lon]
@@ -100,10 +121,12 @@ def editable_items(net, sel):
                                      - {sel["id"]})
     lines = []
     for e, rev in pairs:
-        # only real bends get a handle: near-straight and repeated points are dropped (under 1.5 m off line)
-        xy = [tuple(c[:2]) for c in e.getShape()]
+        # the edge's own geometry (what netconvert built it from, and what a reshape changes); sumolib's
+        # getShape() averages the lane shapes, which can zig-zag. Only real bends get a handle.
+        raw = e.getRawShape() if len(e.getRawShape()) > 2 else e.getShape()
+        xy = [tuple(c[:2]) for c in raw]
         xy = [c for i, c in enumerate(xy) if i == 0 or math.hypot(c[0] - xy[i - 1][0], c[1] - xy[i - 1][1]) > 0.3]
-        shp = [net.convertXY2LonLat(x, y) for x, y in simplify(xy)]
+        shp = [net.convertXY2LonLat(x, y) for x, y in handles(xy)]
         coords = [[lat, lon] for lon, lat in shp]
         coords[0] = node_latlon(net, e.getFromNode().getID())
         coords[-1] = node_latlon(net, e.getToNode().getID())
