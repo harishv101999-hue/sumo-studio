@@ -421,6 +421,11 @@ EDIT_HOWTO = """
     the outline to add a corner.
   - **Undo** (top left of the map) takes back the last change, as many times as you need.
 - Press **Apply shape changes** under the map. The network is rebuilt and you see the result straight away.
+- **Messy junction** (several small nodes and stub roads, often where divided roads cross): select it and use
+  **Clean up this junction** under the map. The parts are outlined in red; press Preview to see it before and after,
+  then Apply. It becomes one junction with fresh turning paths.
+- **Arms, lanes and turns:** the table under a selected junction has one row per arm. Change lanes in or out and
+  tick the turns allowed (left, through, right, U-turn), press Preview, then Apply.
 
 Every change is listed at the bottom of the page, where you can undo it too.
 """
@@ -444,7 +449,10 @@ def net_edit(p):
     focus = st.session_state.get("edit_focus")
     if sel:
         focus = sel["click"]
-    netedit_map(p, net, sel, focus, radius, show_conn, big)
+    cluster = None
+    if sel and sel["kind"] == "node":
+        cluster = network.junction_cluster(net, sel["id"], st.session_state.get("jc_radius", 30))
+    netedit_map(p, net, sel, focus, radius, show_conn, big, cluster)
     if not sel:
         st.info("Nothing selected yet. Click a road or a junction on the map.")
     elif sel["kind"] == "road":
@@ -506,6 +514,9 @@ def describe_edit(e):
         "move_node": lambda: "Junction %s moved" % e["node"],
         "edge_shape": lambda: "Road %s reshaped (%d bend points)" % (e["edge"], len(e.get("points", []))),
         "join_nodes": lambda: "Junctions %s joined into one" % " + ".join(e.get("nodes", [])),
+        "clean_junction": lambda: ("Junction %s cleaned up (%d nodes merged)" % (e.get("node"), len(e.get("nodes", [])))
+                                   if len(e.get("nodes", [])) > 1 else "Junction %s redrawn" % e.get("node")),
+        "junction_turns": lambda: "Junction %s: arms, lanes and turns set" % e.get("node"),
         "split_edge": lambda: "Road %s split at new junction %s" % (e["edge"], e.get("node")),
     }.get(k, lambda: str(e))()
 
@@ -636,7 +647,7 @@ def _lane_layers(net_path, mtime, centre, radius, internal):
     return laneview.build(net, cxy, radius, internal)
 
 
-def netedit_map(p, net, sel, focus, radius, show_conn, big):
+def netedit_map(p, net, sel, focus, radius, show_conn, big, cluster=None):
     """One netedit-like map: lanes at real width over the satellite picture, junction shapes and turning
     paths; the selected road or junction can be dragged and bent on the same map."""
     import math
@@ -686,14 +697,21 @@ def netedit_map(p, net, sel, focus, radius, show_conn, big):
                        tooltip=folium.GeoJsonTooltip(fields=["edge", "name", "lanes", "speed_kmh"])).add_to(m)
     if detail:
         sel_node = sel["id"] if sel and sel["kind"] == "node" else None
-        folium.GeoJson(detail["junctions"], name="Junction shapes",
-                       style_function=lambda f: {"color": "#ff8c00" if f["properties"]["node"] == sel_node else "#202020",
-                                                 "weight": 3 if f["properties"]["node"] == sel_node else 1,
-                                                 "fillColor": "#6e6e6e", "fillOpacity": 0.95},
+        cl_nodes, cl_edges = (set(cluster[0]), set(cluster[1])) if cluster else (set(), set())
+
+        def jstyle(f):
+            nd = f["properties"]["node"]
+            if nd in cl_nodes and len(cl_nodes) > 1:
+                return {"color": "#ff2a2a", "weight": 3, "dashArray": "6,4", "fillColor": "#7a5a5a", "fillOpacity": 0.95}
+            return {"color": "#ff8c00" if nd == sel_node else "#202020", "weight": 3 if nd == sel_node else 1,
+                    "fillColor": "#6e6e6e", "fillOpacity": 0.95}
+        folium.GeoJson(detail["junctions"], name="Junction shapes", style_function=jstyle,
                        tooltip=folium.GeoJsonTooltip(fields=["node", "type"], aliases=["junction", "control"])).add_to(m)
         folium.GeoJson(detail["lanes"], name="Lanes",
-                       style_function=lambda f: {"color": "#202020", "weight": 0.6,
-                                                 "fillColor": "#ff4fb8" if f["properties"]["edge"] in sel_edges else "#4a4a4a",
+                       style_function=lambda f: {"color": "#ff2a2a" if f["properties"]["edge"] in cl_edges else "#202020",
+                                                 "weight": 2 if f["properties"]["edge"] in cl_edges else 0.6,
+                                                 "fillColor": "#ff4fb8" if f["properties"]["edge"] in sel_edges else
+                                                 ("#8a5050" if f["properties"]["edge"] in cl_edges else "#4a4a4a"),
                                                  "fillOpacity": 0.9},
                        tooltip=folium.GeoJsonTooltip(fields=["edge", "name", "lane", "width_m", "speed_kmh"],
                                                      aliases=["road", "name", "lane", "width (m)", "speed (km/h)"])).add_to(m)
@@ -844,18 +862,149 @@ def junction_panel(p, net, sel):
                  help="Removes a junction shape you drew, so the shape is worked out from the roads again."):
         p.cfg.setdefault("base_edits", []).append({"kind": "node_shape", "node": n.getID(), "points": []})
         _save_base_edits(p, 1)
-    near = [x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 60) if x != n.getID()]
-    with st.expander("Join with nearby junction nodes (one junction drawn as several)"):
-        if not near:
-            st.caption("No other junction nodes within 60 m.")
-        else:
-            pick = st.multiselect("Join with", near, default=[x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 30)
-                                                            if x != n.getID()], key="jp_join_" + n.getID())
-            if st.button("Join into one junction", disabled=not pick):
-                p.cfg.setdefault("base_edits", []).append({"kind": "join_nodes", "nodes": [n.getID()] + pick})
-                st.session_state.pop("edit_sel", None)
-                _save_base_edits(p, 1)
-            st.caption("Connections and the signal plan of the joined junction are worked out again.")
+    junction_cleanup(p, net, n)
+    junction_turns_editor(p, net, n)
+
+
+def _preview(p, edits, tag):
+    """Apply edits to a copy of the current network, for a before/after look. Returns (path, warnings)."""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="prev_")
+    out = os.path.join(d, "preview.net.xml")
+    w = network.apply_edits(p.base_net, edits, out, lefthand=p.cfg.get("lefthand", True),
+                            log=os.path.join(d, "netconvert.log"))
+    st.session_state["preview_" + tag] = {"path": out, "warn": w, "edits": edits}
+    return out, w
+
+
+def lane_preview_map(net_path, centre, key, height=360):
+    """A small, look-only netedit-style map of one area of a network file."""
+    from sumoapp import laneview
+    net = laneview.read_full(net_path)
+    lay = laneview.build(net, net.convertLonLat2XY(centre[1], centre[0]), 110, True)
+    m = folium.Map(location=centre, zoom_start=19, tiles=None, max_zoom=21, control_scale=True)
+    folium.TileLayer(tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                     attr="Esri World Imagery", name="Satellite", max_zoom=21, max_native_zoom=19).add_to(m)
+    folium.GeoJson(lay["junctions"], style_function=lambda f: {"color": "#ff8c00", "weight": 2, "fillColor": "#6e6e6e",
+                                                               "fillOpacity": 0.95},
+                   tooltip=folium.GeoJsonTooltip(fields=["node", "type"], aliases=["junction", "control"])).add_to(m)
+    folium.GeoJson(lay["lanes"], style_function=lambda f: {"color": "#202020", "weight": 0.6, "fillColor": "#4a4a4a",
+                                                           "fillOpacity": 0.9},
+                   tooltip=folium.GeoJsonTooltip(fields=["edge", "lane", "width_m"], aliases=["road", "lane", "width (m)"])).add_to(m)
+    folium.GeoJson(lay["dividers"], interactive=False,
+                   style_function=lambda f: {"color": "#fff", "weight": 1.2, "dashArray": "5,7"}).add_to(m)
+    folium.GeoJson(lay["arrows"], interactive=False,
+                   style_function=lambda f: {"weight": 0, "fillColor": "#fff", "fillOpacity": 0.9}).add_to(m)
+    folium.GeoJson(lay["connections"], interactive=False,
+                   style_function=lambda f: {"color": "#ffd84a", "weight": 1.2, "opacity": 0.9}).add_to(m)
+    st_folium(m, height=height, width=None, use_container_width=True, key=key, returned_objects=[])
+
+
+def junction_cleanup(p, net, n):
+    nid = n.getID()
+    st.markdown("#### Clean up this junction")
+    st.caption("For a junction drawn as several small nodes with short stub roads between them (typical where a "
+               "divided road crosses another). The app gathers them, merges them into one junction, and works out its "
+               "shape and turning paths again from scratch.")
+    c1, c2 = st.columns([2, 3])
+    rad = c1.slider("Gather nodes joined by roads shorter than (m)", 5, 80, st.session_state.get("jc_radius", 30), 5,
+                    key="jc_radius")
+    members, inner = network.junction_cluster(net, nid, rad)
+    if len(members) > 1:
+        c2.info("This junction is made of **%d nodes** (%s) with **%d short roads** inside it. They are outlined in "
+                "red on the map." % (len(members), ", ".join(members), len(inner)))
+    else:
+        c2.info("Only this one node was found. A clean-up still redraws its shape and its turning paths from "
+                "scratch. Raise the distance if the junction's other parts were missed.")
+    edit = {"kind": "clean_junction", "nodes": members, "node": nid}
+    b1, b2 = st.columns(2)
+    if b1.button("Preview the clean junction", key="jc_prev"):
+        with st.spinner("Building a preview"):
+            try:
+                _preview(p, [edit], "clean")
+            except Exception as exc:
+                st.error(str(exc))
+    pv = st.session_state.get("preview_clean")
+    if pv and pv["edits"] == [edit] and os.path.exists(pv["path"]):
+        lats, lons = zip(*[mapedit_ll(net, m) for m in members])
+        centre = [sum(lats) / len(lats), sum(lons) / len(lons)]
+        l, r = st.columns(2)
+        with l:
+            st.caption("Now")
+            lane_preview_map(p.base_net, centre, "jc_before")
+        with r:
+            st.caption("After the clean-up")
+            lane_preview_map(pv["path"], centre, "jc_after")
+        if pv["warn"]:
+            with st.expander("netconvert messages"):
+                st.code("\n".join(pv["warn"][:30]))
+        if b2.button("Apply the clean-up", type="primary", key="jc_apply"):
+            p.cfg.setdefault("base_edits", []).append(edit)
+            new_id = ("C_" + members[0]) if len(members) > 1 else nid
+            st.session_state["edit_sel"] = {"kind": "node", "id": new_id, "click": centre}
+            st.session_state.pop("preview_clean", None)
+            _save_base_edits(p, 1)
+    else:
+        b2.button("Apply the clean-up", type="primary", key="jc_apply_off", disabled=True,
+                  help="Look at the preview first.")
+
+
+TURN_COLS = {"L": "Left", "T": "Through", "R": "Right", "U": "U-turn"}
+
+
+def junction_turns_editor(p, net, n):
+    nid = n.getID()
+    st.markdown("#### Arms, lanes and turns")
+    st.caption("One row per arm of the junction. Change the lanes coming in and going out, and tick the turns allowed "
+               "from each arm. The turning paths are then drawn lane by lane from this table: left turns from the "
+               "left lanes, right turns from the right lanes, through traffic in between.")
+    rows = network.junction_arms(net, nid)
+    if not rows:
+        st.caption("This junction has no arms.")
+        return
+    df = pd.DataFrame([{"arm": r["arm"], "road": r["road"] or (r["in_edge"] or r["out_edge"]),
+                        "lanes in": r["lanes_in"], "lanes out": r["lanes_out"],
+                        **{TURN_COLS[k]: (r[k] if r["in_edge"] else None) for k in TURN_COLS}} for r in rows])
+    ed = st.data_editor(df, hide_index=True, width="stretch", key="jt_" + nid, disabled=["arm", "road"],
+                        column_config={"lanes in": st.column_config.NumberColumn(min_value=1, max_value=8, step=1),
+                                       "lanes out": st.column_config.NumberColumn(min_value=1, max_value=8, step=1),
+                                       **{v: st.column_config.CheckboxColumn(v) for v in TURN_COLS.values()}})
+    arms, changed = [], False
+    for r, (_, e) in zip(rows, ed.iterrows()):
+        a = {"in_edge": r["in_edge"], "out_edge": r["out_edge"],
+             "lanes_in": int(e["lanes in"]) if r["in_edge"] and pd.notna(e["lanes in"]) else r["lanes_in"],
+             "lanes_out": int(e["lanes out"]) if r["out_edge"] and pd.notna(e["lanes out"]) else r["lanes_out"]}
+        for k, col in TURN_COLS.items():
+            a[k] = bool(e[col]) if r["in_edge"] and pd.notna(e[col]) else False
+        if a["lanes_in"] != r["lanes_in"] or a["lanes_out"] != r["lanes_out"] or any(a[k] != r[k] for k in TURN_COLS if r["in_edge"]):
+            changed = True
+        arms.append(a)
+    edit = {"kind": "junction_turns", "node": nid, "arms": arms}
+    b1, b2 = st.columns(2)
+    if b1.button("Preview these turns", key="jt_prev", disabled=not changed):
+        with st.spinner("Building a preview"):
+            try:
+                _preview(p, [edit], "turns")
+            except Exception as exc:
+                st.error(str(exc))
+    pv = st.session_state.get("preview_turns")
+    ready = bool(pv and pv["edits"] == [edit] and os.path.exists(pv["path"]))
+    if ready:
+        centre = mapedit_ll(net, nid)
+        l, r = st.columns(2)
+        with l:
+            st.caption("Now")
+            lane_preview_map(p.base_net, centre, "jt_before")
+        with r:
+            st.caption("With these turns")
+            lane_preview_map(pv["path"], centre, "jt_after")
+    if not changed:
+        b2.caption("Change a number or a tick in the table to preview it.")
+    elif b2.button("Apply these turns", type="primary", key="jt_apply", disabled=not ready,
+                   help=None if ready else "Look at the preview first."):
+        p.cfg.setdefault("base_edits", []).append(edit)
+        st.session_state.pop("preview_turns", None)
+        _save_base_edits(p, 1)
 
 
 def mapedit_ll(net, nid):

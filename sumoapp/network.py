@@ -374,7 +374,7 @@ def tls_link_edges(net, tls_id):
 
 
 # --------------------------------------------------------------------------- edits
-EDIT_KINDS = ["lanes", "speed", "width", "node_shape", "close", "add_link", "node_type", "move_node", "edge_shape", "join_nodes", "split_edge"]
+EDIT_KINDS = ["lanes", "speed", "width", "node_shape", "clean_junction", "junction_turns", "close", "add_link", "node_type", "move_node", "edge_shape", "join_nodes", "split_edge"]
 
 
 def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
@@ -543,7 +543,7 @@ def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
     return join_warn + _warnings(out)
 
 
-GEOMETRY_KINDS = ("edge_shape", "split_edge", "join_nodes")
+GEOMETRY_KINDS = ("edge_shape", "split_edge", "join_nodes", "clean_junction", "junction_turns")
 
 
 def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
@@ -563,14 +563,31 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     Road and node edits go through a netconvert patch of the loaded network; shape and split edits
     through a plain-XML round trip, because netconvert cannot patch those.
     """
-    simple = [e for e in edits or [] if e.get("kind") not in GEOMETRY_KINDS]
-    geo = [e for e in edits or [] if e.get("kind") in GEOMETRY_KINDS]
-    if not geo:
-        return _apply_patch(src_net, simple, out_net, lefthand, log)
+    edits = list(edits or [])
+    if not any(e.get("kind") in GEOMETRY_KINDS for e in edits):
+        return _apply_patch(src_net, edits, out_net, lefthand, log)
+    # edits run in the order they were made: runs of road/node edits as one patch, runs of shape edits as one
+    # plain-XML round trip; a merge ends a run, because it changes node and road ids for the edits after it
+    steps, cur, cur_geo = [], [], None
+    for e in edits:
+        g = e.get("kind") in GEOMETRY_KINDS
+        if cur and g != cur_geo:
+            steps.append((cur_geo, cur))
+            cur = []
+        cur.append(e)
+        cur_geo = g
+        if e.get("kind") in ("join_nodes", "clean_junction"):
+            steps.append((cur_geo, cur))
+            cur = []
+    if cur:
+        steps.append((cur_geo, cur))
     tmp = tempfile.mkdtemp(prefix="geo_")
-    mid = os.path.join(tmp, "stage1.net.xml")
-    w = _apply_patch(src_net, simple, mid, lefthand, log)
-    return w + _apply_geometry(mid, geo, out_net, lefthand, log)
+    w, src = [], src_net
+    for i, (g, ch) in enumerate(steps):
+        dst = out_net if i == len(steps) - 1 else os.path.join(tmp, "stage%d.net.xml" % (i + 1))
+        w += (_apply_geometry if g else _apply_patch)(src, ch, dst, lefthand, log)
+        src = dst
+    return w
 
 
 def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
@@ -586,7 +603,7 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
     edges = {e.get("id"): e for e in edg_t.getroot().iter("edge")}
     touched_edges, touched_nodes = set(), set()
     after = {}
-    joins = []
+    joins, resets, turn_edits = [], [], []
     nod_t = ET.parse(pre + ".nod.xml")
 
     def reverse_of(e):
@@ -603,7 +620,22 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
             if any(math.hypot(net.getNode(n).getCoord()[0] - c0[0], net.getNode(n).getCoord()[1] - c0[1]) > 80 for n in ids):
                 probs.append("Warning: nodes %s are more than 80 m apart and were not joined" % ", ".join(ids))
             elif len(ids) >= 2:
-                joins.append(ids)
+                joins.append((ids, "J_" + "_".join(ids)))
+            continue
+        if k == "clean_junction":
+            ids = [n for n in ed.get("nodes", []) if net.hasNode(n)]
+            c0 = net.getNode(ids[0]).getCoord() if ids else (0, 0)
+            if not ids:
+                probs.append("Warning: junction %s not found for a clean-up" % ed.get("node"))
+            elif any(math.hypot(net.getNode(n).getCoord()[0] - c0[0], net.getNode(n).getCoord()[1] - c0[1]) > 120 for n in ids):
+                probs.append("Warning: nodes %s are more than 120 m apart and were not merged" % ", ".join(ids))
+            elif len(ids) >= 2:
+                joins.append((ids, ed.get("new_id") or "C_" + ids[0]))
+            else:
+                resets.append(ids[0])
+            continue
+        if k == "junction_turns":
+            turn_edits.append(ed)
             continue
         if not net.hasEdge(ed.get("edge", "")):
             probs.append("Warning: edge %s not found for a %s edit" % (ed.get("edge"), k))
@@ -639,14 +671,13 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
     nodes_el = {n.get("id"): n for n in nod_t.getroot().iter("node")}
     rejoined = set()      # edges arriving at a joined junction (their connections are recomputed)
     removed_e = set()     # edges inside a joined junction
-    for ids in joins:
+    for ids, nid in joins:
         ids = [i for i in ids if i in nodes_el]
         if len(ids) < 2:
             continue
         xs = [float(nodes_el[i].get("x")) for i in ids]
         ys = [float(nodes_el[i].get("y")) for i in ids]
         cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
-        nid = "J_" + "_".join(ids)
         typ = "traffic_light" if any(nodes_el[i].get("type", "").startswith("traffic_light") for i in ids) else "priority"
         for i in ids:
             nod_t.getroot().remove(nodes_el[i])
@@ -679,6 +710,65 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
                     rejoined.add(e.get("id"))
                 if pts:
                     e.set("shape", " ".join(pts))
+    # clean-up of a single junction: automatic shape and fresh connections
+    for nid in resets:
+        if nid in nodes_el:
+            for a in ("shape", "customShape", "radius"):
+                nodes_el[nid].attrib.pop(a, None)
+        for e in edg_t.getroot().iter("edge"):
+            if e.get("to") == nid:
+                rejoined.add(e.get("id"))
+    # arm table: lane counts and allowed turns, connections written lane by lane
+    explicit = []
+    for ed in turn_edits:
+        nid = ed.get("node")
+        if not net.hasNode(nid):
+            probs.append("Warning: junction %s not found for a turns edit" % nid)
+            continue
+        node = net.getNode(nid)
+        outs = [e for e in node.getOutgoing() if e.getFunction() != "internal"]
+        lanes_new = {}
+        for a in ed.get("arms", []):
+            for key, lk in (("in_edge", "lanes_in"), ("out_edge", "lanes_out")):
+                eid, n_ = a.get(key), a.get(lk)
+                if eid and n_ and net.hasEdge(eid) and int(n_) != net.getEdge(eid).getLaneNumber() and eid in edges:
+                    edges[eid].set("numLanes", str(int(n_)))
+                    for ln in list(edges[eid]):
+                        if ln.tag == "lane":
+                            edges[eid].remove(ln)
+                    lanes_new[eid] = int(n_)
+                    touched_edges.add(eid)
+                    # connections into / out of this road at its other end are worked out again
+                    e_ = net.getEdge(eid)
+                    if key == "in_edge":
+                        for up in e_.getFromNode().getIncoming():
+                            rejoined.add(up.getID())
+                    else:
+                        rejoined.add(eid)
+        for a in ed.get("arms", []):
+            eid = a.get("in_edge")
+            if not eid or not net.hasEdge(eid):
+                continue
+            inc = net.getEdge(eid)
+            n_in = lanes_new.get(eid, inc.getLaneNumber())
+            moves = {m for m in ("L", "T", "R", "U") if a.get(m)}
+            plan = _lane_plan(n_in, moves, lefthand)
+            rejoined.add(eid)
+            for mv, lanes_ in plan.items():
+                tg = [o for o in outs if turn_of(inc, o) == mv]
+                for o in tg:
+                    nt = lanes_new.get(o.getID(), o.getLaneNumber())
+                    cnt = len(lanes_)
+                    for j, li in enumerate(lanes_):
+                        if mv == "T":
+                            tl = round(j * (nt - 1) / max(cnt - 1, 1)) if cnt > 1 else min(li, nt - 1)
+                        elif (mv == "L") == lefthand:      # kerb-side turn: into the kerb lanes
+                            tl = min(j, nt - 1)
+                        else:                              # median-side turn or U-turn: into the median lanes
+                            tl = max(0, nt - cnt + j)
+                        explicit.append((eid, o.getID(), li, int(tl)))
+            if moves and not plan:
+                probs.append("Warning: no turns written for %s" % eid)
     if rejoined:
         drop_tls = set()
         for f in (pre + ".con.xml", pre + ".tll.xml"):
@@ -707,6 +797,16 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
                         for a in ("tl", "linkIndex", "linkIndex2"):
                             c.attrib.pop(a, None)
             t.write(f)
+    if explicit:
+        f = pre + ".con.xml"
+        t = ET.parse(f) if os.path.exists(f) else ET.ElementTree(ET.Element("connections"))
+        for fr, to, fl, tl in explicit:
+            c = ET.SubElement(t.getroot(), "connection")
+            c.set("from", fr)
+            c.set("to", to)
+            c.set("fromLane", str(fl))
+            c.set("toLane", str(tl))
+        t.write(f)
     edg_t.write(pre + ".edg.xml")
     nod_t.write(pre + ".nod.xml")
     # connections leaving a split edge now leave its second part
@@ -729,6 +829,117 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
     if code != 0 or not os.path.exists(out_net):
         raise RuntimeError("netconvert failed while applying shape/split edits:\n" + _errors(out))
     return probs + _warnings(out)
+
+
+# --------------------------------------------------------------------------- junction clean-up
+def junction_cluster(net, nid, radius=35.0):
+    """Nodes that make up one real junction: the node, and nodes reached from it over roads shorter than
+    radius, within 1.5 x radius of it. Returns (node ids, ids of the short roads between them)."""
+    seed = net.getNode(nid)
+    sx, sy = seed.getCoord()
+    members, todo = {nid}, [seed]
+    while todo:
+        n = todo.pop()
+        for e in list(n.getOutgoing()) + list(n.getIncoming()):
+            if e.getFunction() == "internal" or e.getLength() > radius:
+                continue
+            for o in (e.getFromNode(), e.getToNode()):
+                if o.getID() in members:
+                    continue
+                if math.hypot(o.getCoord()[0] - sx, o.getCoord()[1] - sy) <= radius * 1.5:
+                    members.add(o.getID())
+                    todo.append(o)
+    inner = sorted({e.getID() for e in net.getEdges() if e.getFunction() != "internal"
+                    and e.getFromNode().getID() in members and e.getToNode().getID() in members})
+    return sorted(members), inner
+
+
+def _heading(pts, at_end):
+    (ax, ay), (bx, by) = (pts[-2], pts[-1]) if at_end else (pts[0], pts[1])
+    return math.degrees(math.atan2(by - ay, bx - ax))
+
+
+def _edge_pts(e):
+    raw = e.getRawShape()
+    pts = raw if len(raw) >= 2 else e.getShape()
+    # drop points within 3 m of the junction so a tiny kink there does not decide the direction
+    return pts
+
+
+def turn_of(inc, out):
+    """L, T, R or U for going from edge inc into edge out (by the angle at the junction)."""
+    a = _heading(_edge_pts(inc), True)
+    b = _heading(_edge_pts(out), False)
+    d = (b - a + 180) % 360 - 180
+    if inc.getFromNode() == out.getToNode() or abs(d) > 150:
+        return "U"
+    if abs(d) <= 30:
+        return "T"
+    return "L" if d > 0 else "R"
+
+
+def _bearing(net, nid, other):
+    x0, y0 = net.getNode(nid).getCoord()
+    x1, y1 = other.getCoord()
+    return (math.degrees(math.atan2(x1 - x0, y1 - y0)) + 360) % 360   # 0 = north, clockwise
+
+
+def _compass(b):
+    return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((b + 22.5) // 45) % 8]
+
+
+def junction_arms(net, nid):
+    """One row per arm of a junction: the road coming in and the road going out on the same side,
+    their lane counts and the turns allowed now from the road coming in."""
+    n = net.getNode(nid)
+    ins = [e for e in n.getIncoming() if e.getFunction() != "internal"]
+    outs = [e for e in n.getOutgoing() if e.getFunction() != "internal"]
+    items = [(_bearing(net, nid, e.getFromNode()), "in", e) for e in ins] + \
+            [(_bearing(net, nid, e.getToNode()), "out", e) for e in outs]
+    items.sort(key=lambda t: t[0])
+    arms = []
+    for b, kind, e in items:
+        arm = None
+        for a in arms:
+            if abs((a["bearing"] - b + 180) % 360 - 180) <= 30 and a[kind] is None:
+                arm = a
+                break
+        if arm is None:
+            arm = {"bearing": b, "in": None, "out": None}
+            arms.append(arm)
+        arm[kind] = e
+    rows = []
+    for a in sorted(arms, key=lambda a: a["bearing"]):
+        inc, out = a["in"], a["out"]
+        turns = {"L": False, "T": False, "R": False, "U": False}
+        if inc is not None:
+            for tgt in inc.getOutgoing():
+                if tgt.getFunction() != "internal":
+                    turns[turn_of(inc, tgt)] = True
+        name = (inc or out).getName() or ""
+        rows.append({"arm": _compass(a["bearing"]), "road": name,
+                     "in_edge": inc.getID() if inc is not None else None,
+                     "out_edge": out.getID() if out is not None else None,
+                     "lanes_in": inc.getLaneNumber() if inc is not None else None,
+                     "lanes_out": out.getLaneNumber() if out is not None else None, **turns})
+    return rows
+
+
+def _lane_plan(n_in, moves, lefthand):
+    """Which incoming lanes serve which movement. moves: set of 'L','T','R','U'.
+    Lane 0 is the kerb lane (left in left-hand traffic). Returns {move: [lane indices]}."""
+    kerb, median = ("L", "R") if lefthand else ("R", "L")
+    order = [m for m in (kerb, "T", median) if m in moves]
+    plan = {}
+    if order:
+        m = len(order)
+        for k, mv in enumerate(order):
+            a = (k * n_in) // m
+            b = max(a, -(-((k + 1) * n_in) // m) - 1)
+            plan[mv] = list(range(a, b + 1))
+    if "U" in moves:
+        plan["U"] = [n_in - 1]
+    return plan
 
 
 def _position_on(edge, x, y):
