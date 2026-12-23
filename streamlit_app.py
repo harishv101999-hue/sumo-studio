@@ -407,50 +407,44 @@ def net_build(p):
 
 
 EDIT_HOWTO = """
-**How to edit the network**
-1. **Click a road or a junction** on the top map. It turns pink and its settings open below.
-2. **Change its numbers** (lanes, speed, closure, or signal type) in the boxes and press its Save button.
-3. **To move or bend it, use the lower map:**
-   - **orange square** = a junction. Drag it to move the junction; its roads follow.
-   - **white square** = a bend in the road. Drag it to move the bend. Click it to remove it.
-   - **click anywhere on the pink road** (where there is no square) to add a new bend there, then drag it.
-   - **Undo** (top left of the map) takes back the last change, as many times as you need.
-4. Press **Apply shape changes** under the map.
+**How to edit the network** (it works like SUMO netedit, on one map)
+- **Look:** every lane is drawn at its real width over the satellite picture, with white lane lines, white
+  arrows for the direction, grey junction areas and yellow turning paths inside junctions. Zoom in with the
+  mouse wheel. The layers button (top right) turns each of these on or off.
+- **Select:** click a road or a junction. A road turns pink; a junction gets an orange outline.
+- **Change numbers:** the boxes under the map (lanes, lane width, speed, closure, signal type). Press its Save.
+- **Change shape, on the same map:**
+  - **orange square** = a junction. Drag it to move the junction; its roads follow.
+  - **white squares** = bends in the pink line. Drag to move, click to remove.
+  - **click the pink line** where there is no square to add a bend.
+  - **orange outline** around a selected junction = its shape. Drag its corners to reshape the junction, or click
+    the outline to add a corner.
+  - **Undo** (top left of the map) takes back the last change, as many times as you need.
+- Press **Apply shape changes** under the map. The network is rebuilt and you see the result straight away.
 
 Every change is listed at the bottom of the page, where you can undo it too.
 """
 
 
 def net_edit(p):
-    from sumoapp import mapedit
+    from sumoapp import laneview, mapedit
     net = p.net()
     with st.expander("How to edit (read this first)", expanded=not p.cfg.get("base_edits")):
         st.markdown(EDIT_HOWTO)
     sel = st.session_state.get("edit_sel")
     if sel and not ((sel["kind"] == "road" and net.hasEdge(sel["id"])) or (sel["kind"] == "node" and net.hasNode(sel["id"]))):
         sel = None
-    hl = []
-    pts = []
-    if sel and sel["kind"] == "road":
-        hl = [sel["id"]]
-        r = mapedit.road_pairs([net.getEdge(sel["id"])])[0][1]
-        if r is not None:
-            hl.append(r.getID())
-    elif sel:
-        ll = mapedit.node_latlon(net, sel["id"])
-        pts = [{"lat": ll[0], "lon": ll[1], "label": "selected junction", "color": "#ff00aa", "r": 9}]
-    st.caption("Click a road or a junction to select it. Hover a road to see its name and id.")
-    out = net_map(net, color_by=("lanes", lambda v: ramp(v, 1, 4, reverse=True)), key="edit_map", highlight=hl,
-                  points=pts, height=440)
-    if out and out.get("last_clicked"):
-        lc = (out["last_clicked"]["lat"], out["last_clicked"]["lng"])
-        if st.session_state.get("last_click") != lc:
-            st.session_state["last_click"] = lc
-            new = mapedit.select_at(net, lc[0], lc[1])
-            if new:
-                st.session_state["edit_sel"] = new
-                st.session_state.pop("edit_drawings", None)
-                st.rerun()
+    big = laneview.count_lanes(net) > laneview.WHOLE_NET_LIMIT
+    c1, c2, c3 = st.columns([2, 2, 3])
+    radius = c1.selectbox("Draw lanes in detail within", [150, 300, 600, 1200], index=1,
+                          format_func=lambda r: "%d m of the selection" % r, key="ne_radius")
+    show_conn = c2.checkbox("Show turning paths inside junctions", True, key="ne_conn")
+    c3.caption("Click a road or a junction to select it. Lanes are drawn at their real width, with arrows "
+               "for the direction. Zoom in with the mouse wheel to look closely.")
+    focus = st.session_state.get("edit_focus")
+    if sel:
+        focus = sel["click"]
+    netedit_map(p, net, sel, focus, radius, show_conn, big)
     if not sel:
         st.info("Nothing selected yet. Click a road or a junction on the map.")
     elif sel["kind"] == "road":
@@ -503,6 +497,9 @@ def describe_edit(e):
     return {
         "lanes": lambda: "Road %s: %s lanes" % (e["edge"], e["value"]),
         "speed": lambda: "Road %s: speed %s km/h" % (e["edge"], e["value"]),
+        "width": lambda: "Road %s: lane width %s m" % (e["edge"], e["value"]),
+        "node_shape": lambda: ("Junction %s: shape drawn by hand" % e["node"]) if e.get("points") else
+                              ("Junction %s: automatic shape" % e["node"]),
         "close": lambda: "Road %s closed%s" % (e["edge"], " (both directions)" if e.get("both") else ""),
         "add_link": lambda: "New road %s (%s lanes, %s km/h)" % (e["id"], e.get("lanes"), e.get("speed")),
         "node_type": lambda: "Junction %s: %s" % (e["node"], e["value"].replace("_", " ")),
@@ -513,170 +510,271 @@ def describe_edit(e):
     }.get(k, lambda: str(e))()
 
 
-def shape_editor(p, net, sel, key):
-    """The editable map: drag junctions and bend points (Leaflet.draw edit mode)."""
-    from sumoapp import mapedit
-    from branca.element import MacroElement
-    from jinja2 import Template
-    lines, points = mapedit.editable_items(net, sel)
-    if not lines and not points:
-        return
-    allpts = [c for l in lines for c in l["coords"]] + [q["latlon"] for q in points]
-    lats, lons = [a for a, b in allpts], [b for a, b in allpts]
-    import math
-    lat_c, lon_c = (min(lats) + max(lats)) / 2, (min(lons) + max(lons)) / 2
-    span_m = max((max(lats) - min(lats)) * 111000, (max(lons) - min(lons)) * 111000 * math.cos(math.radians(lat_c)), 30)
-    # zoom so the selection fills about 2/3 of a ~750 px wide map (fit_bounds fails when the map loads hidden)
-    zoom = int(max(14, min(19, math.log2(156543 * math.cos(math.radians(lat_c)) * 500 / span_m))))
-    m = folium.Map(location=[lat_c, lon_c], zoom_start=zoom, tiles=None, control_scale=True, max_zoom=20)
-    tiles(m)
-    # other roads, for reference (not editable)
-    folium.GeoJson(network.geojson(net), style_function=lambda f: {"color": "#9aa4b2", "weight": 2, "opacity": 0.7},
-                   name="Other roads").add_to(m)
-    fg = folium.FeatureGroup(name="Editable")
+from branca.element import MacroElement as _MacroElement
+from jinja2 import Template as _Template
 
-    class Props(MacroElement):
-        _template = Template("""{% macro script(this, kwargs) %}
-            {{ this._parent.get_name() }}.feature = {"type": "Feature", "properties": {{ this.props }} };
-        {% endmacro %}""")
 
-        def __init__(self, props):
-            super().__init__()
-            self.props = json.dumps(props)
-    for l in lines:
-        pl = folium.PolyLine(l["coords"], color="#ff00aa", weight=7, opacity=0.9,
-                             tooltip="%s [%s]" % (l["name"] or "road", l["edge"]))
-        pl.add_child(Props({"kind": "road", "edge": l["edge"], "from": l["from"], "to": l["to"]}))
-        pl.add_to(fg)
-    for q in points:
-        # a big orange square for the junction (drag it to move the junction)
-        mk = folium.Marker(q["latlon"], tooltip=q["label"] + " - drag to move",
-                           icon=folium.DivIcon(html='<div style="width:18px;height:18px;background:#ff8c00;'
-                                                    'border:3px solid #fff;box-shadow:0 0 3px #000;"></div>',
-                                               icon_size=(24, 24), icon_anchor=(12, 12), class_name="sumo-node"))
-        mk.add_child(Props({"kind": "node", "node": q["node"]}))
-        mk.add_to(fg)
-    fg.add_to(m)
-    # "edit" must be an options object: with edit=True Leaflet.draw never makes the bend-point squares
-    draw = Draw(feature_group=fg, draw_options={k: False for k in ("polyline", "polygon", "rectangle", "circle",
-                                                                    "circlemarker", "marker")},
-                edit_options={"edit": {"selectedPathOptions": {"maintainColor": True, "dashArray": None, "opacity": 0.9}},
-                              "remove": False},
-                show_geometry_on_click=False)
-    draw.add_to(m)
-
-    class LinkedEdit(MacroElement):
-        """Always in drag mode, with Leaflet.draw's own toolbar hidden. Junctions move with their orange square and
-        pull the road ends along; white squares only at bends; click the road to add a bend; click a white square
-        to remove it; Undo steps back. Every change is sent to the app at once (no Save button)."""
-        _template = Template("""{% macro header(this, kwargs) %}
-            <style>
-              .leaflet-draw, .leaflet-draw-tooltip { display: none !important; }
-              path.leaflet-interactive:focus { outline: none; }
-              .leaflet-editing-icon { width: 12px !important; height: 12px !important; margin-left: -6px !important;
-                                      margin-top: -6px !important; border: 2px solid #333 !important; border-radius: 2px; }
-              .sumo-undo a { width: auto !important; padding: 0 10px; font: bold 13px sans-serif; background: #fff; }
-              .sumo-undo a.off { color: #aaa; cursor: default; }
-            </style>
-        {% endmacro %}
-        {% macro script(this, kwargs) %}
-            (function() {
-                var fg = {{ this.fg.get_name() }}, map = {{ this.map.get_name() }};
-                var h = {{ this.draw.get_name() }}._toolbars.edit._modes.edit.handler;
-                function lines() { var a = []; fg.eachLayer(function(l) { if (l instanceof L.Polyline) { a.push(l); } }); return a; }
-                function nodes() { var a = []; fg.eachLayer(function(m) { if (m instanceof L.Marker && m.feature && m.feature.properties.kind === 'node') { a.push(m); } }); return a; }
-                function tidy() {   // hide the squares at road ends (the orange junction square is used) and the in-between ones
-                    lines().forEach(function(l) {
-                        if (!l.editing || !l.editing._verticesHandlers) { return; }
-                        l.editing._verticesHandlers.forEach(function(v) {
-                            var mk = v._markers || [];
-                            mk.forEach(function(m, i) {
-                                if ((i === 0 || i === mk.length - 1) && m._icon) { m._icon.style.display = 'none'; }
-                                [m._middleLeft, m._middleRight].forEach(function(x) { if (x && x._icon) { x._icon.style.display = 'none'; } });
-                            });
+class LinkedEdit(_MacroElement):
+    """Edit mode for the netedit map, with Leaflet.draw's own toolbar hidden. Orange squares move junctions and
+    pull the road ends (and the junction outline) along; white squares only at bends; click a pink line or the
+    orange outline to add a point; click a white square to remove it; Undo steps back. Every change is sent to
+    the app at once (no Save button)."""
+    _template = _Template("""{% macro header(this, kwargs) %}
+        <style>
+          .leaflet-draw, .leaflet-draw-tooltip { display: none !important; }
+          path.leaflet-interactive:focus { outline: none; }
+          .leaflet-editing-icon { width: 12px !important; height: 12px !important; margin-left: -6px !important;
+                                  margin-top: -6px !important; border: 2px solid #333 !important; border-radius: 2px; }
+          .sumo-undo a { width: auto !important; padding: 0 10px; font: bold 13px sans-serif; background: #fff; }
+          .sumo-undo a.off { color: #aaa; cursor: default; }
+        </style>
+    {% endmacro %}
+    {% macro script(this, kwargs) %}
+        (function() {
+            var fg = {{ this.fg.get_name() }}, map = {{ this.map.get_name() }};
+            var h = {{ this.draw.get_name() }}._toolbars.edit._modes.edit.handler;
+            function isPoly(l) { return l instanceof L.Polygon; }
+            function pts(l) { var a = l.getLatLngs(); return isPoly(l) ? a[0] : a; }
+            function lines() { var a = []; fg.eachLayer(function(l) { if (l instanceof L.Polyline) { a.push(l); } }); return a; }
+            function nodes() { var a = []; fg.eachLayer(function(m) { if (m instanceof L.Marker && m.feature && m.feature.properties.kind === 'node') { a.push(m); } }); return a; }
+            function tidy() {
+                lines().forEach(function(l) {
+                    if (!l.editing || !l.editing._verticesHandlers) { return; }
+                    l.editing._verticesHandlers.forEach(function(v) {
+                        var mk = v._markers || [];
+                        mk.forEach(function(m, i) {
+                            if (!isPoly(l) && (i === 0 || i === mk.length - 1) && m._icon) { m._icon.style.display = 'none'; }
+                            if (isPoly(l) && m._icon) { m._icon.style.borderColor = '#ff8c00'; }
+                            [m._middleLeft, m._middleRight].forEach(function(x) { if (x && x._icon) { x._icon.style.display = 'none'; } });
                         });
                     });
-                }
-                function refresh() { lines().forEach(function(l) { if (l.editing && l.editing.enabled()) { l.editing.updateMarkers(); } }); tidy(); }
-                function state() {
-                    return { l: lines().map(function(l) { return l.getLatLngs().map(function(p) { return [p.lat, p.lng]; }); }),
-                             n: nodes().map(function(m) { var p = m.getLatLng(); return [p.lat, p.lng]; }) };
-                }
-                var hist = [], undoBtn = null;
-                function send() { map.fire('draw:edited', { layers: fg }); }
-                function changed() { hist.push(state()); if (undoBtn) { undoBtn.className = hist.length > 1 ? '' : 'off'; } send(); }
-                function undo() {
-                    if (hist.length < 2) { return; }
-                    hist.pop();
-                    var s = hist[hist.length - 1];
-                    lines().forEach(function(l, i) {
-                        var a = l.getLatLngs();
-                        a.splice.apply(a, [0, a.length].concat(s.l[i].map(function(p) { return L.latLng(p[0], p[1]); })));
-                        l.redraw();
-                    });
-                    nodes().forEach(function(m, i) { m.setLatLng(s.n[i]); });
-                    refresh();
-                    undoBtn.className = hist.length > 1 ? '' : 'off';
-                    send();
-                }
-                // click on the road where there is no square: add a bend there
-                lines().forEach(function(l) {
-                    l.on('click', function(e) {
-                        L.DomEvent.stop(e);
-                        var a = l.getLatLngs(), p = map.latLngToLayerPoint(e.latlng), best = 1e18, at = 1;
-                        for (var i = 0; i < a.length - 1; i++) {
-                            var d = L.LineUtil.pointToSegmentDistance(p, map.latLngToLayerPoint(a[i]), map.latLngToLayerPoint(a[i + 1]));
-                            if (d < best) { best = d; at = i + 1; }
-                        }
-                        a.splice(at, 0, L.latLng(e.latlng.lat, e.latlng.lng));
-                        l.redraw(); refresh(); changed();
-                    });
                 });
-                nodes().forEach(function(m) {
-                    var nid = m.feature.properties.node;
-                    m.on('drag', function() {
-                        var ll = m.getLatLng();
-                        lines().forEach(function(l) {
-                            var p = l.feature.properties, a = l.getLatLngs(), ch = false;
+            }
+            function refresh() { lines().forEach(function(l) { if (l.editing && l.editing.enabled()) { l.editing.updateMarkers(); } }); tidy(); }
+            function state() {
+                return { l: lines().map(function(l) { return pts(l).map(function(p) { return [p.lat, p.lng]; }); }),
+                         n: nodes().map(function(m) { var p = m.getLatLng(); return [p.lat, p.lng]; }) };
+            }
+            var hist = [], undoBtn = null;
+            function send() { map.fire('draw:edited', { layers: fg }); }
+            function changed() { hist.push(state()); if (undoBtn) { undoBtn.className = hist.length > 1 ? '' : 'off'; } send(); }
+            function undo() {
+                if (hist.length < 2) { return; }
+                hist.pop();
+                var s = hist[hist.length - 1];
+                lines().forEach(function(l, i) {
+                    var a = pts(l);
+                    a.splice.apply(a, [0, a.length].concat(s.l[i].map(function(p) { return L.latLng(p[0], p[1]); })));
+                    l.redraw();
+                });
+                nodes().forEach(function(m, i) { m.setLatLng(s.n[i]); });
+                refresh();
+                undoBtn.className = hist.length > 1 ? '' : 'off';
+                send();
+            }
+            // click on a line where there is no square: add a point there
+            lines().forEach(function(l) {
+                l.on('click', function(e) {
+                    L.DomEvent.stop(e);
+                    var a = pts(l), p = map.latLngToLayerPoint(e.latlng), best = 1e18, at = 1;
+                    var n = isPoly(l) ? a.length : a.length - 1;
+                    for (var i = 0; i < n; i++) {
+                        var d = L.LineUtil.pointToSegmentDistance(p, map.latLngToLayerPoint(a[i]), map.latLngToLayerPoint(a[(i + 1) % a.length]));
+                        if (d < best) { best = d; at = i + 1; }
+                    }
+                    a.splice(at, 0, L.latLng(e.latlng.lat, e.latlng.lng));
+                    l.redraw(); refresh(); changed();
+                });
+            });
+            nodes().forEach(function(m) {
+                var nid = m.feature.properties.node, last = null;
+                m.on('dragstart', function() { last = m.getLatLng(); });
+                m.on('drag', function() {
+                    var ll = m.getLatLng();
+                    var dl = last ? ll.lat - last.lat : 0, dn = last ? ll.lng - last.lng : 0;
+                    last = ll;
+                    lines().forEach(function(l) {
+                        var p = l.feature.properties, a = pts(l), ch = false;
+                        if (p.kind === 'road') {
                             if (p.from === nid) { a[0].lat = ll.lat; a[0].lng = ll.lng; ch = true; }
                             if (p.to === nid) { a[a.length - 1].lat = ll.lat; a[a.length - 1].lng = ll.lng; ch = true; }
-                            if (ch) { l.redraw(); }
-                        });
+                        } else if (p.kind === 'jshape' && p.node === nid) {
+                            a.forEach(function(q) { q.lat += dl; q.lng += dn; }); ch = true;
+                        }
+                        if (ch) { l.redraw(); }
                     });
-                    m.on('dragend', function() { refresh(); changed(); });
                 });
-                map.on('draw:editvertex', function() { setTimeout(function() { tidy(); changed(); }, 0); });
-                var Undo = L.Control.extend({
-                    options: { position: 'topleft' },
-                    onAdd: function() {
-                        var d = L.DomUtil.create('div', 'leaflet-bar sumo-undo');
-                        undoBtn = L.DomUtil.create('a', 'off', d);
-                        undoBtn.href = '#'; undoBtn.innerHTML = '&#8630; Undo'; undoBtn.title = 'Undo the last change on this map';
-                        L.DomEvent.on(undoBtn, 'click', function(e) { L.DomEvent.stop(e); undo(); });
-                        L.DomEvent.disableClickPropagation(d);
-                        return d;
-                    }
-                });
-                map.addControl(new Undo());
-                setTimeout(function() { if (!h.enabled()) { h.enable(); } tidy(); hist = [state()]; }, 50);
-            })();
-        {% endmacro %}""")
+                m.on('dragend', function() { refresh(); changed(); });
+            });
+            map.on('draw:editvertex', function() { setTimeout(function() { tidy(); changed(); }, 0); });
+            var Undo = L.Control.extend({
+                options: { position: 'topleft' },
+                onAdd: function() {
+                    var d = L.DomUtil.create('div', 'leaflet-bar sumo-undo');
+                    undoBtn = L.DomUtil.create('a', 'off', d);
+                    undoBtn.href = '#'; undoBtn.innerHTML = '&#8630; Undo'; undoBtn.title = 'Undo the last change on this map';
+                    L.DomEvent.on(undoBtn, 'click', function(e) { L.DomEvent.stop(e); undo(); });
+                    L.DomEvent.disableClickPropagation(d);
+                    return d;
+                }
+            });
+            map.addControl(new Undo());
+            setTimeout(function() { if (!h.enabled()) { h.enable(); } tidy(); hist = [state()]; }, 50);
+        })();
+    {% endmacro %}""")
 
-        def __init__(self, draw, fmap, group):
-            super().__init__()
-            self.draw, self.map, self.fg = draw, fmap, group
-    m.add_child(LinkedEdit(draw, m, fg))
-    out = st_folium(m, height=460, width=None, use_container_width=True, key=key, returned_objects=["all_drawings"])
+    def __init__(self, draw, fmap, group):
+        super().__init__()
+        self.draw, self.map, self.fg = draw, fmap, group
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _lane_layers(net_path, mtime, centre, radius, internal):
+    from sumoapp import laneview
+    net = laneview.read_full(net_path)
+    cxy = None if centre is None else net.convertLonLat2XY(centre[1], centre[0])
+    return laneview.build(net, cxy, radius, internal)
+
+
+def netedit_map(p, net, sel, focus, radius, show_conn, big):
+    """One netedit-like map: lanes at real width over the satellite picture, junction shapes and turning
+    paths; the selected road or junction can be dragged and bent on the same map."""
+    import math
+    from sumoapp import laneview, mapedit
+    from branca.element import MacroElement
+    from jinja2 import Template
+    lat0, lon0, lat1, lon1 = network.bounds_latlon(net)
+    # what to draw lane by lane: the whole network when small, otherwise the area around the selection
+    lines, points = mapedit.editable_items(net, sel) if sel else ([], [])
+    jshape = {"node": sel["id"], "coords": mapedit.junction_shape(net, sel["id"])} if sel and sel["kind"] == "node" else None
+    # view: the selection, else the whole network
+    if sel:
+        pts = [c for l in lines for c in l["coords"]] + [q["latlon"] for q in points]
+        if sel["kind"] == "node":
+            pts = [q["latlon"] for q in points[:1]] + (jshape["coords"] if jshape else [])
+        la = [a for a, b in pts]
+        lo = [b for a, b in pts]
+        lat_c, lon_c = (min(la) + max(la)) / 2, (min(lo) + max(lo)) / 2
+        span = max((max(la) - min(la)) * 111000, (max(lo) - min(lo)) * 111000 * math.cos(math.radians(lat_c)), 25)
+    else:
+        lat_c, lon_c = (lat0 + lat1) / 2, (lon0 + lon1) / 2
+        span = max((lat1 - lat0) * 111000, (lon1 - lon0) * 111000 * math.cos(math.radians(lat_c)), 100)
+    zoom = int(max(13, min(20, math.log2(156543 * math.cos(math.radians(lat_c)) * 600 / span))))
+    if big and not focus:
+        detail = None
+    else:
+        centre, rad = None, None
+        if big:   # around the selection (all of it), else around the last click
+            centre = (round(lat_c, 6), round(lon_c, 6)) if sel else tuple(focus)
+            rad = int(max(radius, span / 2 + 60)) if sel else radius
+        detail = _lane_layers(p.base_net, os.path.getmtime(p.base_net), centre, rad, show_conn)
+    m = folium.Map(location=[lat_c, lon_c], zoom_start=zoom, tiles=None, control_scale=True, max_zoom=21)
+    folium.TileLayer("OpenStreetMap", name="Map", max_zoom=21, max_native_zoom=19).add_to(m)
+    folium.TileLayer(tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                     attr="Esri World Imagery", name="Satellite", max_zoom=21, max_native_zoom=19).add_to(m)
+    drawn = {f["properties"]["edge"] for f in detail["lanes"]["features"]} if detail else set()
+    sel_edges = set()
+    if sel and sel["kind"] == "road":
+        sel_edges = {l["edge"] for l in lines} | {l["reverse"] for l in lines if l["reverse"]}
+    # roads outside the detailed area: centrelines
+    gj = network.geojson(net)
+    gj = {"type": "FeatureCollection", "features": [f for f in gj["features"] if f["properties"]["edge"] not in drawn]}
+    if gj["features"]:
+        folium.GeoJson(gj, name="Roads (centre lines)",
+                       style_function=lambda f: {"color": "#ff00aa" if f["properties"]["edge"] in sel_edges else "#3b6fd8",
+                                                 "weight": 3, "opacity": 0.8},
+                       tooltip=folium.GeoJsonTooltip(fields=["edge", "name", "lanes", "speed_kmh"])).add_to(m)
+    if detail:
+        sel_node = sel["id"] if sel and sel["kind"] == "node" else None
+        folium.GeoJson(detail["junctions"], name="Junction shapes",
+                       style_function=lambda f: {"color": "#ff8c00" if f["properties"]["node"] == sel_node else "#202020",
+                                                 "weight": 3 if f["properties"]["node"] == sel_node else 1,
+                                                 "fillColor": "#6e6e6e", "fillOpacity": 0.95},
+                       tooltip=folium.GeoJsonTooltip(fields=["node", "type"], aliases=["junction", "control"])).add_to(m)
+        folium.GeoJson(detail["lanes"], name="Lanes",
+                       style_function=lambda f: {"color": "#202020", "weight": 0.6,
+                                                 "fillColor": "#ff4fb8" if f["properties"]["edge"] in sel_edges else "#4a4a4a",
+                                                 "fillOpacity": 0.9},
+                       tooltip=folium.GeoJsonTooltip(fields=["edge", "name", "lane", "width_m", "speed_kmh"],
+                                                     aliases=["road", "name", "lane", "width (m)", "speed (km/h)"])).add_to(m)
+        lane_marks = folium.FeatureGroup(name="Lane lines and arrows")
+        folium.GeoJson(detail["dividers"], interactive=False,
+                       style_function=lambda f: {"color": "#ffffff", "weight": 1.2, "dashArray": "5,7", "opacity": 0.9}).add_to(lane_marks)
+        folium.GeoJson(detail["arrows"], interactive=False,
+                       style_function=lambda f: {"color": "#ffffff", "weight": 0, "fillColor": "#ffffff", "fillOpacity": 0.9}).add_to(lane_marks)
+        lane_marks.add_to(m)
+        if detail["connections"]["features"]:
+            folium.GeoJson(detail["connections"], name="Turning paths", interactive=False,
+                           style_function=lambda f: {"color": "#ffd84a", "weight": 1, "opacity": 0.85}).add_to(m)
+    out_drawings = None
+    if sel:
+        fg = folium.FeatureGroup(name="Editing")
+
+        class Props(MacroElement):
+            _template = Template("""{% macro script(this, kwargs) %}
+                {{ this._parent.get_name() }}.feature = {"type": "Feature", "properties": {{ this.props }} };
+            {% endmacro %}""")
+
+            def __init__(self, props):
+                super().__init__()
+                self.props = json.dumps(props)
+        if jshape and len(jshape["coords"]) >= 3:
+            pg = folium.Polygon(jshape["coords"], color="#ff8c00", weight=2, fill=False,
+                                tooltip="Junction outline: drag its corners to reshape the junction")
+            pg.add_child(Props({"kind": "jshape", "node": jshape["node"]}))
+            pg.add_to(fg)
+        for l in lines:
+            pl = folium.PolyLine(l["coords"], color="#ff00aa", weight=4, opacity=0.95,
+                                 tooltip="%s [%s] - click to add a bend" % (l["name"] or "road", l["edge"]))
+            pl.add_child(Props({"kind": "road", "edge": l["edge"], "from": l["from"], "to": l["to"]}))
+            pl.add_to(fg)
+        for q in points:
+            mk = folium.Marker(q["latlon"], tooltip=q["label"] + " - drag to move",
+                               icon=folium.DivIcon(html='<div style="width:16px;height:16px;background:#ff8c00;'
+                                                        'border:3px solid #fff;box-shadow:0 0 3px #000;"></div>',
+                                                   icon_size=(22, 22), icon_anchor=(11, 11), class_name="sumo-node"))
+            mk.add_child(Props({"kind": "node", "node": q["node"]}))
+            mk.add_to(fg)
+        fg.add_to(m)
+        # "edit" must be an options object: with edit=True Leaflet.draw never makes the bend-point squares
+        draw = Draw(feature_group=fg, draw_options={k: False for k in ("polyline", "polygon", "rectangle", "circle",
+                                                                        "circlemarker", "marker")},
+                    edit_options={"edit": {"selectedPathOptions": {"maintainColor": True, "dashArray": None,
+                                                                   "opacity": 0.95, "fill": False}},
+                                  "remove": False},
+                    show_geometry_on_click=False)
+        draw.add_to(m)
+        m.add_child(LinkedEdit(draw, m, fg))
+    folium.LayerControl(collapsed=True).add_to(m)
+    out = st_folium(m, height=620, width=None, use_container_width=True,
+                    key="ne_%s_%s_%s_%s" % (sel["kind"] if sel else "", sel["id"] if sel else "", radius, show_conn),
+                    returned_objects=["last_clicked", "all_drawings"])
+    if out and out.get("last_clicked"):
+        lc = (out["last_clicked"]["lat"], out["last_clicked"]["lng"])
+        if st.session_state.get("last_click") != lc:
+            st.session_state["last_click"] = lc
+            st.session_state["edit_focus"] = list(lc)
+            new = laneview.pick(net, lc[0], lc[1])
+            if new and not (sel and new["kind"] == sel["kind"] and new["id"] == sel["id"]):
+                st.session_state["edit_sel"] = new
+                st.session_state.pop("edit_drawings", None)
+                st.rerun()
+            elif not new and big and not sel:
+                st.rerun()
+    if big and not focus:
+        st.caption("This network is large, so lanes are drawn only near what you select. Click on the map to look closer.")
+    if not sel:
+        return
     drawings = (out or {}).get("all_drawings")
     if drawings:
         st.session_state["edit_drawings"] = drawings
-    edits = mapedit.diff(net, lines, points, st.session_state.get("edit_drawings"))
+    edits = mapedit.diff(net, lines, points, st.session_state.get("edit_drawings"), jshape=jshape)
     c1, c2 = st.columns([1, 2])
     if edits:
         c2.write("Ready to apply: " + "; ".join(describe_edit(e) for e in edits))
     else:
-        c2.caption("No shape changes yet. Drag a square, or click the pink road to add a bend.")
-    if c1.button("Apply shape changes", type="primary", disabled=not edits, key="apply_" + key):
+        c2.caption("No shape changes yet. Drag a square, or click the pink line to add a bend.")
+    if c1.button("Apply shape changes", type="primary", disabled=not edits, key="apply_shape"):
         p.cfg.setdefault("base_edits", []).extend(edits)
         st.session_state.pop("edit_drawings", None)
         _save_base_edits(p, len(edits))
@@ -690,11 +788,12 @@ def road_panel(p, net, sel):
     st.caption("Edge %s%s, %.0f m long, from junction %s to %s."
                % (e.getID(), (" and the opposite direction %s" % rev.getID()) if rev is not None else " (one-way)",
                   e.getLength(), e.getFromNode().getID(), e.getToNode().getID()))
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     lanes = c1.number_input("Lanes", 1, 8, e.getLaneNumber(), key="rp_lanes_" + e.getID())
-    speed = c2.number_input("Speed (km/h)", 5.0, 140.0, round(e.getSpeed() * 3.6, 1), key="rp_speed_" + e.getID())
-    both = c3.checkbox("Both directions", rev is not None, disabled=rev is None, key="rp_both_" + e.getID())
-    close = c4.checkbox("Close this road", False, key="rp_close_" + e.getID())
+    width = c2.number_input("Lane width (m)", 2.0, 5.0, round(e.getLanes()[0].getWidth(), 2), 0.1, key="rp_width_" + e.getID())
+    speed = c3.number_input("Speed (km/h)", 5.0, 140.0, round(e.getSpeed() * 3.6, 1), key="rp_speed_" + e.getID())
+    both = c4.checkbox("Both directions", rev is not None, disabled=rev is None, key="rp_both_" + e.getID())
+    close = c5.checkbox("Close this road", False, key="rp_close_" + e.getID())
     if st.button("Save road", type="primary"):
         ids = [e.getID()] + ([rev.getID()] if (both and rev is not None) else [])
         edits = []
@@ -707,6 +806,8 @@ def road_panel(p, net, sel):
                 edits.append({"kind": "lanes", "edge": i, "value": int(lanes)})
             if abs(float(speed) - ee.getSpeed() * 3.6) > 0.05:
                 edits.append({"kind": "speed", "edge": i, "value": float(speed)})
+            if abs(float(width) - ee.getLanes()[0].getWidth()) > 0.04:
+                edits.append({"kind": "width", "edge": i, "value": float(width)})
         if edits:
             p.cfg.setdefault("base_edits", []).extend(edits)
             if close:
@@ -714,9 +815,6 @@ def road_panel(p, net, sel):
             _save_base_edits(p, len(edits))
         else:
             st.info("Nothing changed.")
-    st.markdown("**Shape:** drag a square to move it, **click the pink road** to add a bend, click a white square to "
-                "remove it, **Undo** on the map steps back. Then press **Apply shape changes**.")
-    shape_editor(p, net, sel, "shape_" + e.getID())
     with st.expander("Cut this road in two where you clicked (for a new access road or junction)"):
         lat, lon = sel["click"]
         nid = st.text_input("Name of the new junction", "split%d" % (len(p.cfg.get("base_edits", [])) + 1), key="sp_id")
@@ -742,9 +840,10 @@ def junction_panel(p, net, sel):
         _save_base_edits(p, 1)
     if typ == "traffic_light" and cur == typ:
         st.caption("Set its timings or police control in the Signals tab.")
-    st.markdown("**Position and the roads at it:** drag the orange square to move the junction (its roads follow), click a pink road to add a bend, "
-                "**Undo** on the map steps back. Then press **Apply shape changes**.")
-    shape_editor(p, net, sel, "shape_node_" + n.getID())
+    if st.button("Go back to the automatic junction shape", key="jp_auto_" + n.getID(),
+                 help="Removes a junction shape you drew, so the shape is worked out from the roads again."):
+        p.cfg.setdefault("base_edits", []).append({"kind": "node_shape", "node": n.getID(), "points": []})
+        _save_base_edits(p, 1)
     near = [x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 60) if x != n.getID()]
     with st.expander("Join with nearby junction nodes (one junction drawn as several)"):
         if not near:

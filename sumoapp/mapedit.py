@@ -115,8 +115,32 @@ def editable_items(net, sel):
     return lines, points
 
 
-def diff(net, lines, points, drawings, tol_m=0.8):
-    """Edits from the geometry returned by the map (GeoJSON features with our properties)."""
+def junction_shape(net, nid):
+    """The junction's outline as [[lat, lon], ...] (open ring), with near-straight points dropped."""
+    shp = [tuple(c[:2]) for c in (net.getNode(nid).getShape() or [])]
+    if len(shp) < 3:
+        return []
+    if shp[0] == shp[-1]:
+        shp = shp[:-1]
+    keep = []
+    n = len(shp)
+    for i in range(n):   # drop points that lie on the line between their neighbours (under 0.4 m off)
+        (ax, ay), (bx, by), (cx, cy) = shp[i - 1], shp[i], shp[(i + 1) % n]
+        seg = math.hypot(cx - ax, cy - ay)
+        off = abs((cy - ay) * (bx - ax) - (cx - ax) * (by - ay)) / seg if seg > 1e-9 else 0
+        if off > 0.4 or seg < 1e-9:
+            keep.append(shp[i])
+    keep = [c for i, c in enumerate(keep) if i == 0 or math.hypot(c[0] - keep[i - 1][0], c[1] - keep[i - 1][1]) > 0.3]
+    out = []
+    for x, y in keep if len(keep) >= 3 else shp:
+        lon, lat = net.convertXY2LonLat(x, y)
+        out.append([lat, lon])
+    return out
+
+
+def diff(net, lines, points, drawings, tol_m=0.8, jshape=None):
+    """Edits from the geometry returned by the map (GeoJSON features with our properties).
+    jshape = {"node": id, "coords": [[lat, lon], ...]} when a junction outline was drawn for editing."""
     edits = []
     by_edge = {l["edge"]: l for l in lines}
     by_node = {p["node"]: p for p in points}
@@ -146,6 +170,25 @@ def diff(net, lines, points, drawings, tol_m=0.8):
         if changed:
             edits.append({"kind": "edge_shape", "edge": line["edge"], "points": new_mid,
                           "both": line["reverse"] is not None})
+    if jshape and jshape.get("coords"):
+        nid = jshape["node"]
+        old = jshape["coords"]
+        # moving the junction square drags its outline along: that alone is no custom shape
+        dlat = dlon = 0.0
+        if nid in moved:
+            o = node_latlon(net, nid)
+            dlat, dlon = moved[nid][0] - o[0], moved[nid][1] - o[1]
+        for f in drawings or []:
+            props = f.get("properties") or {}
+            g = f.get("geometry") or {}
+            if props.get("kind") != "jshape" or g.get("type") != "Polygon" or not g.get("coordinates"):
+                continue
+            ring = [[c[1], c[0]] for c in g["coordinates"][0]]
+            if len(ring) > 1 and ring[0] == ring[-1]:
+                ring = ring[:-1]
+            ref = [[a + dlat, b + dlon] for a, b in old]
+            if len(ring) != len(ref) or any(_dist_m(net, a, b) > tol_m for a, b in zip(ring, ref)):
+                edits.append({"kind": "node_shape", "node": nid, "points": ring})
     for nid, ll in moved.items():
         edits.insert(0, {"kind": "move_node", "node": nid, "lat": ll[0], "lon": ll[1]})
     return edits

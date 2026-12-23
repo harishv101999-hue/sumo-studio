@@ -9,7 +9,7 @@ Steps in the app: **1 Project → 2 Network → 3 Demand → 4 Scenarios → 5 R
 | Step | What you do | What the app does |
 |---|---|---|
 | 1 Project | Name, simulation window, analysis hour, seeds, vehicle and driver table | Saves settings; Indian mixed-traffic defaults for 9 classes (sizes, PCU per IRC:106, headway, lane discipline, red-light and give-way behaviour) |
-| 2 Network | Draw the area on the map, or upload a QGIS layer (.gpkg, .geojson, zipped .shp), an .osm file or a .net.xml | Builds the SUMO network (netconvert, left-hand traffic); edit lanes, speeds, closures, new links, junction control; click a road or junction to select it, then drag junctions and bend points on the map, click a road to add a bend, Undo on the map, join nodes, split a road; signal timings or police (manual) control; download/upload .net.xml for netedit |
+| 2 Network | Draw the area on the map, or upload a QGIS layer (.gpkg, .geojson, zipped .shp), an .osm file or a .net.xml | Builds the SUMO network (netconvert, left-hand traffic); edit lanes, speeds, closures, new links, junction control; netedit-style map with every lane at its real width (lane lines, arrows, junction shapes, turning paths) over the satellite picture; click a road or junction, then drag junctions, bend points and junction outlines on the same map, click to add a bend, Undo; lane width and custom junction shapes; join nodes, split a road; signal timings or police (manual) control; download/upload .net.xml for netedit |
 | 3 Demand | Upload the 15-min classified count Excels, place each junction, map each movement to its arms | Reads TMC and tube counts; SUMO routeSampler picks routes between the network boundaries so all junction counts are matched together (count-based OD); shows GEH and R²; fixed routes (shuttles, buses with stops) |
 | 4 Scenarios | Add scenarios | Demand growth %, new development trips, road widening, new link or closure (also one-way), signal timing, special events (extra trips + closures + shuttles); parts combine |
 | 5 Run | Pick scenarios | Runs each scenario with several seeds in the background (2 at a time) |
@@ -98,6 +98,7 @@ sumoapp/
   tmc.py             reads count Excels (survey layout, template, or any table with column mapping)
   network.py         OSM / QGIS / net.xml import, edits (incl. move/reshape/join/split), signal programs
   mapedit.py         click-to-select and drag-to-edit on the map (turns dragged shapes into edits)
+  laneview.py        netedit-style lane, junction and turning-path drawing from the .net.xml
   police.py          police (manual) signal control through TraCI, samples, stage log
   recording.py       frame-by-frame drawing of a re-simulated window, zip and MP4
   mapping.py         junction arms and movement mapping

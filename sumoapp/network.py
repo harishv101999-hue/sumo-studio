@@ -374,7 +374,7 @@ def tls_link_edges(net, tls_id):
 
 
 # --------------------------------------------------------------------------- edits
-EDIT_KINDS = ["lanes", "speed", "close", "add_link", "node_type", "move_node", "edge_shape", "join_nodes", "split_edge"]
+EDIT_KINDS = ["lanes", "speed", "width", "node_shape", "close", "add_link", "node_type", "move_node", "edge_shape", "join_nodes", "split_edge"]
 
 
 def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
@@ -382,6 +382,8 @@ def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
 
     {"kind": "lanes", "edge": id, "value": n}
     {"kind": "speed", "edge": id, "value": km/h}
+    {"kind": "width", "edge": id, "value": metres}      (width of every lane of the edge)
+    {"kind": "node_shape", "node": id, "points": [[lat, lon], ...]}  (custom junction shape; [] = automatic)
     {"kind": "close", "edge": id}                       (edge removed; also "both": True removes the reverse)
     {"kind": "add_link", "id": id, "from": node, "to": node, "lanes": n, "speed": km/h,
          "two_way": bool, "name": str, "from_latlon": [lat, lon] (new node), "to_latlon": [...]}
@@ -433,6 +435,12 @@ def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
             for i in ids:
                 if net.hasEdge(i):
                     del_l.append('<delete id=%s/>' % quoteattr(i))
+        elif k == "width" and net.hasEdge(ed["edge"]):
+            edg_l.append('<edge id=%s width="%.2f"/>' % (quoteattr(ed["edge"]), float(ed["value"])))
+        elif k == "node_shape" and net.hasNode(ed["node"]):
+            pts = [net.convertLonLat2XY(float(b), float(a)) for a, b in ed.get("points") or []]
+            shp = " ".join("%.2f,%.2f" % (x, y) for x, y in pts) if len(pts) >= 3 else ""
+            nod_l.append('<node id=%s shape="%s"/>' % (quoteattr(ed["node"]), shp))
         elif k == "node_type" and net.hasNode(ed["node"]):
             nod_l.append('<node id=%s type="%s"/>' % (quoteattr(ed["node"]), ed["value"]))
         elif k == "add_link":
