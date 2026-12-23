@@ -78,7 +78,8 @@ def editable_items(net, sel):
         n = net.getNode(sel["id"])
         edges = [x for x in list(n.getIncoming()) + list(n.getOutgoing()) if x.getFunction() != "internal"]
         pairs = road_pairs(edges)
-        nodes = [sel["id"]]
+        nodes = [sel["id"]] + sorted({x for e, _ in pairs for x in (e.getFromNode().getID(), e.getToNode().getID())}
+                                     - {sel["id"]})
     lines = []
     for e, rev in pairs:
         shp = [net.convertXY2LonLat(x, y) for x, y in e.getShape()]

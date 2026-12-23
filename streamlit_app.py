@@ -408,14 +408,14 @@ def net_build(p):
 
 EDIT_HOWTO = """
 **How to edit the network**
-1. **Click a road or a junction** on the top map. It turns pink and opens below.
-2. **Change its numbers** (lanes, speed, signal or priority) with the boxes and press Save.
-3. **To change its shape or position:** on the lower map press the **pencil button** (left side), then **drag**:
-   - the **big square** at a junction moves the junction;
-   - the **small squares** along a road are bend points: drag one to bend the road;
-   - the **faint squares** halfway between bend points add a new bend point when you drag them;
-   - **click** a bend point to delete it.
-4. Press **Save** next to the pencil, then **Apply shape changes** under the map.
+1. **Click a road or a junction** on the top map. It turns pink and its settings open below.
+2. **Change its numbers** (lanes, speed, closure, or signal type) in the boxes and press its Save button.
+3. **To move or bend it, use the lower map.** It is already in drag mode:
+   - **orange square** = a junction. Drag it to move the junction.
+   - **white squares** along the pink road = bend points. Drag one to bend the road. Click one to remove it.
+   - **faint white squares** halfway between two points: drag one to add a new bend there.
+     A straight road has one of these in its middle.
+4. Press **Save** at the top left of the lower map, then **Apply shape changes** under it.
 
 Every change is listed at the bottom of the page, where you can undo it.
 """
@@ -523,8 +523,12 @@ def shape_editor(p, net, sel, key):
         return
     allpts = [c for l in lines for c in l["coords"]] + [q["latlon"] for q in points]
     lats, lons = [a for a, b in allpts], [b for a, b in allpts]
-    m = folium.Map(location=[sum(lats) / len(lats), sum(lons) / len(lons)], zoom_start=17, tiles=None,
-                   control_scale=True)
+    import math
+    lat_c, lon_c = (min(lats) + max(lats)) / 2, (min(lons) + max(lons)) / 2
+    span_m = max((max(lats) - min(lats)) * 111000, (max(lons) - min(lons)) * 111000 * math.cos(math.radians(lat_c)), 30)
+    # zoom so the selection fills about 2/3 of a ~750 px wide map (fit_bounds fails when the map loads hidden)
+    zoom = int(max(14, min(19, math.log2(156543 * math.cos(math.radians(lat_c)) * 500 / span_m))))
+    m = folium.Map(location=[lat_c, lon_c], zoom_start=zoom, tiles=None, control_scale=True, max_zoom=20)
     tiles(m)
     # other roads, for reference (not editable)
     folium.GeoJson(network.geojson(net), style_function=lambda f: {"color": "#9aa4b2", "weight": 2, "opacity": 0.7},
@@ -542,17 +546,69 @@ def shape_editor(p, net, sel, key):
     for l in lines:
         pl = folium.PolyLine(l["coords"], color="#ff00aa", weight=7, opacity=0.9,
                              tooltip="%s [%s]" % (l["name"] or "road", l["edge"]))
-        pl.add_child(Props({"kind": "road", "edge": l["edge"]}))
+        pl.add_child(Props({"kind": "road", "edge": l["edge"], "from": l["from"], "to": l["to"]}))
         pl.add_to(fg)
     for q in points:
-        mk = folium.Marker(q["latlon"], tooltip=q["label"])
+        # a big orange square for the junction (drag it to move the junction)
+        mk = folium.Marker(q["latlon"], tooltip=q["label"] + " - drag to move",
+                           icon=folium.DivIcon(html='<div style="width:18px;height:18px;background:#ff8c00;'
+                                                    'border:3px solid #fff;box-shadow:0 0 3px #000;"></div>',
+                                               icon_size=(24, 24), icon_anchor=(12, 12), class_name="sumo-node"))
         mk.add_child(Props({"kind": "node", "node": q["node"]}))
         mk.add_to(fg)
     fg.add_to(m)
-    Draw(feature_group=fg, draw_options={k: False for k in ("polyline", "polygon", "rectangle", "circle",
-                                                             "circlemarker", "marker")},
-         edit_options={"edit": True, "remove": False}).add_to(m)
-    m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(40, 40))
+    # "edit" must be an options object: with edit=True Leaflet.draw never makes the bend-point squares
+    draw = Draw(feature_group=fg, draw_options={k: False for k in ("polyline", "polygon", "rectangle", "circle",
+                                                                    "circlemarker", "marker")},
+                edit_options={"edit": {"selectedPathOptions": {"maintainColor": True, "dashArray": "10, 8"}},
+                              "remove": False},
+                show_geometry_on_click=False)
+    draw.add_to(m)
+
+    class LinkedEdit(MacroElement):
+        """Start the map in drag mode (and go back into it after Save or Cancel). A junction is moved with its
+        orange square only: the road ends follow it, and the white squares at the road ends are hidden."""
+        _template = Template("""{% macro script(this, kwargs) %}
+            (function() {
+                var fg = {{ this.fg.get_name() }}, map = {{ this.map.get_name() }};
+                var h = {{ this.draw.get_name() }}._toolbars.edit._modes.edit.handler;
+                function lines() { var a = []; fg.eachLayer(function(l) { if (l instanceof L.Polyline) { a.push(l); } }); return a; }
+                function hideEnds() {
+                    lines().forEach(function(l) {
+                        if (!l.editing || !l.editing._verticesHandlers) { return; }
+                        l.editing._verticesHandlers.forEach(function(v) {
+                            var mk = v._markers || [];
+                            if (mk.length) { [mk[0], mk[mk.length - 1]].forEach(function(m) { if (m._icon) { m._icon.style.display = 'none'; } }); }
+                        });
+                    });
+                }
+                fg.eachLayer(function(m) {
+                    if (!(m instanceof L.Marker) || !m.feature || m.feature.properties.kind !== 'node') { return; }
+                    var nid = m.feature.properties.node;
+                    m.on('drag', function() {
+                        var ll = m.getLatLng();
+                        lines().forEach(function(l) {
+                            var p = l.feature.properties, a = l.getLatLngs(), ch = false;
+                            if (p.from === nid) { a[0].lat = ll.lat; a[0].lng = ll.lng; ch = true; }
+                            if (p.to === nid) { a[a.length - 1].lat = ll.lat; a[a.length - 1].lng = ll.lng; ch = true; }
+                            if (ch) { l.redraw(); }
+                        });
+                    });
+                    m.on('dragend', function() {
+                        lines().forEach(function(l) { if (l.editing && l.editing.enabled()) { l.editing.updateMarkers(); } });
+                        hideEnds();
+                    });
+                });
+                var on = function() { setTimeout(function() { if (!h.enabled()) { h.enable(); } hideEnds(); }, 50); };
+                map.on('draw:editstop', on);
+                on();
+            })();
+        {% endmacro %}""")
+
+        def __init__(self, draw, fmap, group):
+            super().__init__()
+            self.draw, self.map, self.fg = draw, fmap, group
+    m.add_child(LinkedEdit(draw, m, fg))
     out = st_folium(m, height=460, width=None, use_container_width=True, key=key, returned_objects=["all_drawings"])
     drawings = (out or {}).get("all_drawings")
     if drawings:
@@ -562,7 +618,7 @@ def shape_editor(p, net, sel, key):
     if edits:
         c2.write("Ready to apply: " + "; ".join(describe_edit(e) for e in edits))
     else:
-        c2.caption("No shape changes yet. Press the pencil on the map, drag, then press Save on the map.")
+        c2.caption("No shape changes yet. Drag a square on the map, then press Save at the top left of the map.")
     if c1.button("Apply shape changes", type="primary", disabled=not edits, key="apply_" + key):
         p.cfg.setdefault("base_edits", []).extend(edits)
         st.session_state.pop("edit_drawings", None)
@@ -601,7 +657,7 @@ def road_panel(p, net, sel):
             _save_base_edits(p, len(edits))
         else:
             st.info("Nothing changed.")
-    st.markdown("**Shape:** press the pencil on the map below and drag the squares (see *How to edit*).")
+    st.markdown("**Shape:** drag the squares on the map below, press **Save** on the map, then **Apply shape changes**.")
     shape_editor(p, net, sel, "shape_" + e.getID())
     with st.expander("Cut this road in two where you clicked (for a new access road or junction)"):
         lat, lon = sel["click"]
@@ -628,7 +684,7 @@ def junction_panel(p, net, sel):
         _save_base_edits(p, 1)
     if typ == "traffic_light" and cur == typ:
         st.caption("Set its timings or police control in the Signals tab.")
-    st.markdown("**Position and the roads at it:** press the pencil on the map below and drag (see *How to edit*).")
+    st.markdown("**Position and the roads at it:** drag the orange square to move the junction, or the white squares to bend its roads. Press **Save** on the map, then **Apply shape changes**.")
     shape_editor(p, net, sel, "shape_node_" + n.getID())
     near = [x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 60) if x != n.getID()]
     with st.expander("Join with nearby junction nodes (one junction drawn as several)"):
