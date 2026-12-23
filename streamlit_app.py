@@ -406,163 +406,247 @@ def net_build(p):
         st.success("Current network: %s" % network.stats(p.net()))
 
 
+EDIT_HOWTO = """
+**How to edit the network**
+1. **Click a road or a junction** on the top map. It turns pink and opens below.
+2. **Change its numbers** (lanes, speed, signal or priority) with the boxes and press Save.
+3. **To change its shape or position:** on the lower map press the **pencil button** (left side), then **drag**:
+   - the **big square** at a junction moves the junction;
+   - the **small squares** along a road are bend points: drag one to bend the road;
+   - the **faint squares** halfway between bend points add a new bend point when you drag them;
+   - **click** a bend point to delete it.
+4. Press **Save** next to the pencil, then **Apply shape changes** under the map.
+
+Every change is listed at the bottom of the page, where you can undo it.
+"""
+
+
 def net_edit(p):
+    from sumoapp import mapedit
     net = p.net()
-    st.caption("Hover a road to see its edge id. Base network edits apply to every scenario; scenario-only changes "
-               "are made in step 4.")
-    view = st.radio("Colour by", ["Lanes", "Speed limit"], horizontal=True)
-    if view == "Lanes":
-        cb = ("lanes", lambda v: ramp(v, 1, 4, reverse=True))
-    else:
-        cb = ("speed_kmh", lambda v: ramp(v, 20, 80, reverse=True))
-    show_nodes = st.checkbox("Show nodes on the map", value=False, help="Small dots with the node id on hover.")
+    with st.expander("How to edit (read this first)", expanded=not p.cfg.get("base_edits")):
+        st.markdown(EDIT_HOWTO)
+    sel = st.session_state.get("edit_sel")
+    if sel and not ((sel["kind"] == "road" and net.hasEdge(sel["id"])) or (sel["kind"] == "node" and net.hasNode(sel["id"]))):
+        sel = None
+    hl = []
     pts = []
-    if show_nodes:
-        nt = network.node_table(net)
-        if len(nt) > 1500:
-            nt = nt[(nt["in"] + nt["out"]) > 2]
-        pts = [{"lat": r.lat, "lon": r.lon, "label": "node %s (%s)" % (r.node, r.type), "color": "#222222", "r": 3}
-               for r in nt.itertuples()]
-    bend = st.session_state.get("bend_points", [])
-    pts += [{"lat": a, "lon": b, "label": "bend point %d" % (i + 1), "color": "#ff00aa", "r": 5} for i, (a, b) in enumerate(bend)]
-    out = net_map(net, color_by=cb, key="edit_map", points=pts)
+    if sel and sel["kind"] == "road":
+        hl = [sel["id"]]
+        r = mapedit.road_pairs([net.getEdge(sel["id"])])[0][1]
+        if r is not None:
+            hl.append(r.getID())
+    elif sel:
+        ll = mapedit.node_latlon(net, sel["id"])
+        pts = [{"lat": ll[0], "lon": ll[1], "label": "selected junction", "color": "#ff00aa", "r": 9}]
+    st.caption("Click a road or a junction to select it. Hover a road to see its name and id.")
+    out = net_map(net, color_by=("lanes", lambda v: ramp(v, 1, 4, reverse=True)), key="edit_map", highlight=hl,
+                  points=pts, height=440)
     if out and out.get("last_clicked"):
         lc = (out["last_clicked"]["lat"], out["last_clicked"]["lng"])
-        clicks = st.session_state.setdefault("clicks", [])
-        if not clicks or clicks[-1] != lc:
-            clicks.append(lc)
-            del clicks[:-10]
-            if st.session_state.get("collect_bends"):
-                st.session_state.setdefault("bend_points", []).append(lc)
+        if st.session_state.get("last_click") != lc:
+            st.session_state["last_click"] = lc
+            new = mapedit.select_at(net, lc[0], lc[1])
+            if new:
+                st.session_state["edit_sel"] = new
+                st.session_state.pop("edit_drawings", None)
                 st.rerun()
-        st.session_state["last_click"] = lc
-        near = network.nearest_nodes(net, lc[0], lc[1], 60)[:5]
-        ne, nd = network.nearest_edge(net, lc[0], lc[1])
-        st.caption("Clicked %.6f, %.6f. Nearest nodes: %s. Nearest road: %s"
-                   % (lc[0], lc[1], ", ".join("%s (%.0f m)" % (n, d) for d, n in near) or "none within 60 m",
-                      ("%s (%.0f m)" % (ne, nd)) if ne else "none within 40 m"))
-    with st.expander("Move, reshape, join or split (node and shape editing)"):
-        node_shape_tools(p, net)
+    if not sel:
+        st.info("Nothing selected yet. Click a road or a junction on the map.")
+    elif sel["kind"] == "road":
+        road_panel(p, net, sel)
+    else:
+        junction_panel(p, net, sel)
 
-    st.subheader("Roads")
-    et = network.edge_table(net)
-    et["closed"] = False
-    q = st.text_input("Filter by name or edge id", "")
-    show = et[et.edge.str.contains(q, case=False, regex=False) | et.name.str.contains(q, case=False, regex=False)] if q else et
-    ed = st.data_editor(show, width="stretch", height=300, key="edge_ed",
-                        disabled=["edge", "name", "from", "to", "type", "length_m", "lane_width_m", "priority"],
-                        column_config={"closed": st.column_config.CheckboxColumn("close road")})
-    if st.button("Apply road changes"):
-        edits = p.cfg.setdefault("base_edits", [])
-        orig = show.set_index("edge")
-        n = 0
-        for _, r in ed.iterrows():
-            o = orig.loc[r["edge"]]
-            if int(r["lanes"]) != int(o["lanes"]):
-                edits.append({"kind": "lanes", "edge": r["edge"], "value": int(r["lanes"])})
-                n += 1
-            if abs(float(r["speed_kmh"]) - float(o["speed_kmh"])) > 0.05:
-                edits.append({"kind": "speed", "edge": r["edge"], "value": float(r["speed_kmh"])})
-                n += 1
-            if bool(r["closed"]):
-                edits.append({"kind": "close", "edge": r["edge"]})
-                n += 1
-        _save_base_edits(p, n)
-
-    with st.expander("Add a new link"):
+    with st.expander("All roads as a table (lanes, speed, closures for many roads at once)"):
+        et = network.edge_table(net)
+        et["closed"] = False
+        q = st.text_input("Filter by name or edge id", "")
+        show = et[et.edge.str.contains(q, case=False, regex=False) | et.name.str.contains(q, case=False, regex=False)] if q else et
+        ed = st.data_editor(show, width="stretch", height=300, key="edge_ed",
+                            disabled=["edge", "name", "from", "to", "type", "length_m", "lane_width_m", "priority"],
+                            column_config={"closed": st.column_config.CheckboxColumn("close road")})
+        if st.button("Apply table changes"):
+            edits = p.cfg.setdefault("base_edits", [])
+            orig = show.set_index("edge")
+            n = 0
+            for _, r in ed.iterrows():
+                o = orig.loc[r["edge"]]
+                if int(r["lanes"]) != int(o["lanes"]):
+                    edits.append({"kind": "lanes", "edge": r["edge"], "value": int(r["lanes"])})
+                    n += 1
+                if abs(float(r["speed_kmh"]) - float(o["speed_kmh"])) > 0.05:
+                    edits.append({"kind": "speed", "edge": r["edge"], "value": float(r["speed_kmh"])})
+                    n += 1
+                if bool(r["closed"]):
+                    edits.append({"kind": "close", "edge": r["edge"]})
+                    n += 1
+            _save_base_edits(p, n)
+    with st.expander("Add a new road (link) between two points"):
         add_link_form(p, net, "base")
-    with st.expander("Junction control (signal, priority, all-way stop)"):
-        nt = network.node_table(net)
-        nt = nt[(nt["in"] > 1) | (nt["out"] > 1)]
-        c1, c2 = st.columns(2)
-        sel = c1.multiselect("Junction nodes", list(nt.node), help="Click the map to see the nearest node ids.")
-        typ = c2.selectbox("Control", ["traffic_light", "priority", "right_before_left", "allway_stop", "priority_stop"])
-        if st.button("Set control") and sel:
-            for n in sel:
-                p.cfg["base_edits"].append({"kind": "node_type", "node": n, "value": typ})
-            _save_base_edits(p, len(sel))
-    st.subheader("Base network edits")
+    st.subheader("Your changes")
     be = p.cfg.get("base_edits", [])
     if be:
-        df = pd.DataFrame(be)
-        st.dataframe(df, width="stretch")
-        c1, c2 = st.columns(2)
-        drop = c1.multiselect("Remove edits (row numbers)", list(range(len(be))))
-        if c1.button("Remove selected edits") and drop:
+        st.dataframe(pd.DataFrame([{"#": i, "change": describe_edit(e)} for i, e in enumerate(be)]),
+                     width="stretch", hide_index=True)
+        c1, c2 = st.columns([3, 1])
+        drop = c1.multiselect("Undo changes (pick their numbers)", list(range(len(be))))
+        if c2.button("Undo selected") and drop:
             p.cfg["base_edits"] = [e for i, e in enumerate(be) if i not in drop]
             _save_base_edits(p, 0)
     else:
-        st.caption("No edits yet.")
+        st.caption("No changes yet.")
 
 
-def node_shape_tools(p, net):
-    clicks = st.session_state.get("clicks", [])
-    tool = st.radio("Tool", ["Move a node", "Reshape a road", "Join nodes into one junction", "Split a road"],
-                    horizontal=True, key="ns_tool")
-    nodes = sorted(n.getID() for n in net.getNodes())
-    edges = sorted(e.getID() for e in net.getEdges() if e.getFunction() != "internal")
+def describe_edit(e):
+    k = e.get("kind")
+    return {
+        "lanes": lambda: "Road %s: %s lanes" % (e["edge"], e["value"]),
+        "speed": lambda: "Road %s: speed %s km/h" % (e["edge"], e["value"]),
+        "close": lambda: "Road %s closed%s" % (e["edge"], " (both directions)" if e.get("both") else ""),
+        "add_link": lambda: "New road %s (%s lanes, %s km/h)" % (e["id"], e.get("lanes"), e.get("speed")),
+        "node_type": lambda: "Junction %s: %s" % (e["node"], e["value"].replace("_", " ")),
+        "move_node": lambda: "Junction %s moved" % e["node"],
+        "edge_shape": lambda: "Road %s reshaped (%d bend points)" % (e["edge"], len(e.get("points", []))),
+        "join_nodes": lambda: "Junctions %s joined into one" % " + ".join(e.get("nodes", [])),
+        "split_edge": lambda: "Road %s split at new junction %s" % (e["edge"], e.get("node")),
+    }.get(k, lambda: str(e))()
 
-    def near_node(c):
-        nn = network.nearest_nodes(net, c[0], c[1], 80) if c else []
-        return nn[0][1] if nn else None
 
-    def ll_inputs(prefix, c):
-        a, b = st.columns(2)
-        lat = a.number_input("Latitude", value=float(c[0]) if c else 0.0, format="%.6f", key=prefix + "_lat")
-        lon = b.number_input("Longitude", value=float(c[1]) if c else 0.0, format="%.6f", key=prefix + "_lon")
-        return lat, lon
-    if tool == "Move a node":
-        st.caption("Click the node on the map, then click where it should go. The form fills in from your last two "
-                   "clicks; you can also type the values.")
-        guess = near_node(clicks[-2]) if len(clicks) >= 2 else None
-        nid = st.selectbox("Node", nodes, index=nodes.index(guess) if guess in nodes else 0, key="mv_node")
-        lat, lon = ll_inputs("mv", clicks[-1] if clicks else None)
-        if st.button("Move node"):
-            p.cfg["base_edits"].append({"kind": "move_node", "node": nid, "lat": lat, "lon": lon})
-            _save_base_edits(p, 1)
-    elif tool == "Reshape a road":
-        st.caption("Pick the road, press Start, then click the bend points on the map in order from the road's start "
-                   "to its end. Both directions get the same shape unless you untick it.")
-        guess = network.nearest_edge(net, *clicks[-1])[0] if clicks else None
-        eid = st.selectbox("Road (edge)", edges, index=edges.index(guess) if guess in edges else 0, key="sh_edge")
-        both = st.checkbox("Also the opposite direction", True, key="sh_both")
-        c1, c2, c3 = st.columns(3)
-        if c1.button("Start collecting bend points"):
-            st.session_state["collect_bends"] = True
-            st.session_state["bend_points"] = []
-            st.rerun()
-        if c2.button("Clear points"):
-            st.session_state["bend_points"] = []
-            st.rerun()
-        bp = st.session_state.get("bend_points", [])
-        st.write("Bend points: %d%s" % (len(bp), " (collecting: click the map)" if st.session_state.get("collect_bends") else ""))
-        if c3.button("Apply shape", disabled=not bp):
-            p.cfg["base_edits"].append({"kind": "edge_shape", "edge": eid, "points": [list(x) for x in bp], "both": both})
-            st.session_state["collect_bends"] = False
-            st.session_state["bend_points"] = []
-            _save_base_edits(p, 1)
-    elif tool == "Join nodes into one junction":
-        st.caption("For junctions drawn as several nodes (dual carriageways, staggered arms). Nodes must be within 80 m. "
-                   "Connections and the signal plan at the new junction are recomputed.")
-        c = clicks[-1] if clicks else None
-        guess = [n for d, n in network.nearest_nodes(net, c[0], c[1], 40)] if c else []
-        sel = st.multiselect("Nodes to join", nodes, default=[g for g in guess if g in nodes], key="jn_nodes")
-        if st.button("Join nodes", disabled=len(sel) < 2):
-            p.cfg["base_edits"].append({"kind": "join_nodes", "nodes": sel})
-            _save_base_edits(p, 1)
+def shape_editor(p, net, sel, key):
+    """The editable map: drag junctions and bend points (Leaflet.draw edit mode)."""
+    from sumoapp import mapedit
+    from branca.element import MacroElement
+    from jinja2 import Template
+    lines, points = mapedit.editable_items(net, sel)
+    if not lines and not points:
+        return
+    allpts = [c for l in lines for c in l["coords"]] + [q["latlon"] for q in points]
+    lats, lons = [a for a, b in allpts], [b for a, b in allpts]
+    m = folium.Map(location=[sum(lats) / len(lats), sum(lons) / len(lons)], zoom_start=17, tiles=None,
+                   control_scale=True)
+    tiles(m)
+    # other roads, for reference (not editable)
+    folium.GeoJson(network.geojson(net), style_function=lambda f: {"color": "#9aa4b2", "weight": 2, "opacity": 0.7},
+                   name="Other roads").add_to(m)
+    fg = folium.FeatureGroup(name="Editable")
+
+    class Props(MacroElement):
+        _template = Template("""{% macro script(this, kwargs) %}
+            {{ this._parent.get_name() }}.feature = {"type": "Feature", "properties": {{ this.props }} };
+        {% endmacro %}""")
+
+        def __init__(self, props):
+            super().__init__()
+            self.props = json.dumps(props)
+    for l in lines:
+        pl = folium.PolyLine(l["coords"], color="#ff00aa", weight=7, opacity=0.9,
+                             tooltip="%s [%s]" % (l["name"] or "road", l["edge"]))
+        pl.add_child(Props({"kind": "road", "edge": l["edge"]}))
+        pl.add_to(fg)
+    for q in points:
+        mk = folium.Marker(q["latlon"], tooltip=q["label"])
+        mk.add_child(Props({"kind": "node", "node": q["node"]}))
+        mk.add_to(fg)
+    fg.add_to(m)
+    Draw(feature_group=fg, draw_options={k: False for k in ("polyline", "polygon", "rectangle", "circle",
+                                                             "circlemarker", "marker")},
+         edit_options={"edit": True, "remove": False}).add_to(m)
+    m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(40, 40))
+    out = st_folium(m, height=460, width=None, use_container_width=True, key=key, returned_objects=["all_drawings"])
+    drawings = (out or {}).get("all_drawings")
+    if drawings:
+        st.session_state["edit_drawings"] = drawings
+    edits = mapedit.diff(net, lines, points, st.session_state.get("edit_drawings"))
+    c1, c2 = st.columns([1, 2])
+    if edits:
+        c2.write("Ready to apply: " + "; ".join(describe_edit(e) for e in edits))
     else:
-        st.caption("Click the road where a new access or junction should be. A new node is made there and the road is "
-                   "cut in two (the second part gets the id with _b). Re-check the movement mapping if the road is "
-                   "an arm of a counted junction.")
-        c = clicks[-1] if clicks else None
-        guess = network.nearest_edge(net, *c)[0] if c else None
-        eid = st.selectbox("Road (edge)", edges, index=edges.index(guess) if guess in edges else 0, key="sp_edge")
-        lat, lon = ll_inputs("sp", c)
-        nid = st.text_input("New node id", "split%d" % (len(p.cfg.get("base_edits", [])) + 1), key="sp_id")
-        both = st.checkbox("Also the opposite direction", True, key="sp_both")
-        if st.button("Split road"):
-            p.cfg["base_edits"].append({"kind": "split_edge", "edge": eid, "lat": lat, "lon": lon, "node": nid, "both": both})
+        c2.caption("No shape changes yet. Press the pencil on the map, drag, then press Save on the map.")
+    if c1.button("Apply shape changes", type="primary", disabled=not edits, key="apply_" + key):
+        p.cfg.setdefault("base_edits", []).extend(edits)
+        st.session_state.pop("edit_drawings", None)
+        _save_base_edits(p, len(edits))
+
+
+def road_panel(p, net, sel):
+    from sumoapp import mapedit
+    e = net.getEdge(sel["id"])
+    rev = mapedit.road_pairs([e])[0][1]
+    st.subheader("Road: %s" % (e.getName() or e.getID()))
+    st.caption("Edge %s%s, %.0f m long, from junction %s to %s."
+               % (e.getID(), (" and the opposite direction %s" % rev.getID()) if rev is not None else " (one-way)",
+                  e.getLength(), e.getFromNode().getID(), e.getToNode().getID()))
+    c1, c2, c3, c4 = st.columns(4)
+    lanes = c1.number_input("Lanes", 1, 8, e.getLaneNumber(), key="rp_lanes_" + e.getID())
+    speed = c2.number_input("Speed (km/h)", 5.0, 140.0, round(e.getSpeed() * 3.6, 1), key="rp_speed_" + e.getID())
+    both = c3.checkbox("Both directions", rev is not None, disabled=rev is None, key="rp_both_" + e.getID())
+    close = c4.checkbox("Close this road", False, key="rp_close_" + e.getID())
+    if st.button("Save road", type="primary"):
+        ids = [e.getID()] + ([rev.getID()] if (both and rev is not None) else [])
+        edits = []
+        for i in ids:
+            ee = net.getEdge(i)
+            if close:
+                edits.append({"kind": "close", "edge": i})
+                continue
+            if int(lanes) != ee.getLaneNumber():
+                edits.append({"kind": "lanes", "edge": i, "value": int(lanes)})
+            if abs(float(speed) - ee.getSpeed() * 3.6) > 0.05:
+                edits.append({"kind": "speed", "edge": i, "value": float(speed)})
+        if edits:
+            p.cfg.setdefault("base_edits", []).extend(edits)
+            if close:
+                st.session_state.pop("edit_sel", None)
+            _save_base_edits(p, len(edits))
+        else:
+            st.info("Nothing changed.")
+    st.markdown("**Shape:** press the pencil on the map below and drag the squares (see *How to edit*).")
+    shape_editor(p, net, sel, "shape_" + e.getID())
+    with st.expander("Cut this road in two where you clicked (for a new access road or junction)"):
+        lat, lon = sel["click"]
+        nid = st.text_input("Name of the new junction", "split%d" % (len(p.cfg.get("base_edits", [])) + 1), key="sp_id")
+        if st.button("Cut the road here"):
+            p.cfg.setdefault("base_edits", []).append({"kind": "split_edge", "edge": e.getID(), "lat": lat, "lon": lon,
+                                                       "node": nid, "both": True})
             _save_base_edits(p, 1)
+        st.caption("The second part gets the id %s_b. If this road is an arm of a counted junction, check its movements in step 3." % e.getID())
+
+
+def junction_panel(p, net, sel):
+    n = net.getNode(sel["id"])
+    st.subheader("Junction: %s" % n.getID())
+    st.caption("%s, %d roads in, %d roads out." % (n.getType().replace("_", " "), len(n.getIncoming()), len(n.getOutgoing())))
+    types = ["traffic_light", "priority", "right_before_left", "allway_stop", "priority_stop"]
+    labels = {"traffic_light": "Traffic signal", "priority": "Priority (main road first)", "right_before_left":
+              "Equal (first come)", "allway_stop": "All-way stop", "priority_stop": "Stop on minor roads"}
+    cur = n.getType() if n.getType() in types else ("traffic_light" if n.getType().startswith("traffic_light") else "priority")
+    c1, c2 = st.columns([2, 1])
+    typ = c1.selectbox("Control", types, index=types.index(cur), format_func=labels.get, key="jp_type_" + n.getID())
+    if c2.button("Save junction", type="primary", disabled=typ == cur):
+        p.cfg.setdefault("base_edits", []).append({"kind": "node_type", "node": n.getID(), "value": typ})
+        _save_base_edits(p, 1)
+    if typ == "traffic_light" and cur == typ:
+        st.caption("Set its timings or police control in the Signals tab.")
+    st.markdown("**Position and the roads at it:** press the pencil on the map below and drag (see *How to edit*).")
+    shape_editor(p, net, sel, "shape_node_" + n.getID())
+    near = [x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 60) if x != n.getID()]
+    with st.expander("Join with nearby junction nodes (one junction drawn as several)"):
+        if not near:
+            st.caption("No other junction nodes within 60 m.")
+        else:
+            pick = st.multiselect("Join with", near, default=[x for d, x in network.nearest_nodes(net, *mapedit_ll(net, n.getID()), 30)
+                                                            if x != n.getID()], key="jp_join_" + n.getID())
+            if st.button("Join into one junction", disabled=not pick):
+                p.cfg.setdefault("base_edits", []).append({"kind": "join_nodes", "nodes": [n.getID()] + pick})
+                st.session_state.pop("edit_sel", None)
+                _save_base_edits(p, 1)
+            st.caption("Connections and the signal plan of the joined junction are worked out again.")
+
+
+def mapedit_ll(net, nid):
+    from sumoapp import mapedit
+    return mapedit.node_latlon(net, nid)
 
 
 def _save_base_edits(p, n):
