@@ -470,10 +470,12 @@ def net_edit(p):
     if sel and not ((sel["kind"] == "road" and net.hasEdge(sel["id"])) or (sel["kind"] == "node" and net.hasNode(sel["id"]))):
         sel = None
     big = laneview.count_lanes(net) > laneview.WHOLE_NET_LIMIT
-    c1, c2, c3 = st.columns([2, 2, 3])
+    c1, c2, c4, c3 = st.columns([2, 2, 2, 3])
     radius = c1.selectbox("Draw lanes in detail within", [150, 300, 600, 1200], index=1,
                           format_func=lambda r: "%d m of the selection" % r, key="ne_radius")
     show_conn = c2.checkbox("Show turning paths inside junctions", True, key="ne_conn")
+    c4.select_slider("Bend squares", ["fewer", "normal", "more"], value="normal", key="ne_detail",
+                     help="More squares follow every small curve of the road; fewer keeps only the big bends.")
     c3.caption("Click a road or a junction to select it. Lanes are drawn at their real width, with arrows "
                "for the direction. Zoom in with the mouse wheel to look closely.")
     focus = st.session_state.get("edit_focus")
@@ -686,7 +688,11 @@ def netedit_map(p, net, sel, focus, radius, show_conn, big, cluster=None):
     from jinja2 import Template
     lat0, lon0, lat1, lon1 = network.bounds_latlon(net)
     # what to draw lane by lane: the whole network when small, otherwise the area around the selection
-    lines, points = mapedit.editable_items(net, sel) if sel else ([], [])
+    detail_lv = st.session_state.get("ne_detail", "normal")
+    if st.session_state.get("_ne_detail_prev") != detail_lv:      # other squares: old drag results no longer fit
+        st.session_state.pop("edit_drawings", None)
+        st.session_state["_ne_detail_prev"] = detail_lv
+    lines, points = mapedit.editable_items(net, sel, detail_lv) if sel else ([], [])
     jshape = {"node": sel["id"], "coords": mapedit.junction_shape(net, sel["id"])} if sel and sel["kind"] == "node" else None
     # view: the selection, else the whole network
     if sel:
@@ -795,7 +801,8 @@ def netedit_map(p, net, sel, focus, radius, show_conn, big, cluster=None):
         m.add_child(LinkedEdit(draw, m, fg))
     folium.LayerControl(collapsed=True).add_to(m)
     out = st_folium(m, height=620, width=None, use_container_width=True,
-                    key="ne_%s_%s_%s_%s" % (sel["kind"] if sel else "", sel["id"] if sel else "", radius, show_conn),
+                    key="ne_%s_%s_%s_%s_%s" % (sel["kind"] if sel else "", sel["id"] if sel else "", radius, show_conn,
+                                              detail_lv),
                     returned_objects=["last_clicked", "all_drawings"])
     if out and out.get("last_clicked"):
         lc = (out["last_clicked"]["lat"], out["last_clicked"]["lng"])

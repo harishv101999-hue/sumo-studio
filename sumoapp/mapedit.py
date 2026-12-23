@@ -33,22 +33,23 @@ def simplify(xy, tol=1.5):
     return simplify(xy[:idx + 1], tol)[:-1] + simplify(xy[idx:], tol)
 
 
-def handles(xy, max_per_m=1 / 40.0, hard_max=15):
-    """The bend points to offer as drag handles: only real bends. OSM roads are often traced with a point
-    every few metres and a wobble of a metre or two, so the tolerance grows until there is at most about one
-    handle per 40 m (and never more than hard_max), and handles closer than 12 m are merged."""
+DETAIL = {"fewer": (5.0, 20.0), "normal": (2.5, 10.0), "more": (1.0, 4.0)}   # (off-line tolerance m, min gap m)
+
+
+def handles(xy, detail="normal", hard_max=80):
+    """The bend points to offer as drag handles: a point is kept where the road bends away from a straight line
+    by more than the tolerance (Douglas-Peucker), so the pink line follows the drawn lanes. Points closer
+    together than the minimum gap are merged, so the wobble of traced OSM roads doesn't flood the road."""
     if len(xy) <= 2:
         return list(xy)
-    length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(xy, xy[1:]))
-    cap = max(1, min(hard_max, int(length * max_per_m)))
-    tol = 2.5
+    tol, gap = DETAIL.get(detail, DETAIL["normal"])
     pts = simplify(xy, tol)
-    while len(pts) - 2 > cap and tol < 200:
+    while len(pts) - 2 > hard_max:
         tol *= 1.5
         pts = simplify(xy, tol)
     out = [pts[0]]
     for q in pts[1:-1]:
-        if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) >= 12 and math.hypot(q[0] - pts[-1][0], q[1] - pts[-1][1]) >= 12:
+        if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) >= gap and math.hypot(q[0] - pts[-1][0], q[1] - pts[-1][1]) >= gap:
             out.append(q)
     out.append(pts[-1])
     return out
@@ -98,7 +99,7 @@ def select_at(net, lat, lon, node_radius=15, road_radius=40):
     return None
 
 
-def editable_items(net, sel):
+def editable_items(net, sel, detail="normal"):
     """Lines (roads) and points (junctions) to draw as editable for a selection.
 
     Returns (lines, points): lines = [{edge, reverse, name, coords [[lat, lon], ...]}],
@@ -126,7 +127,7 @@ def editable_items(net, sel):
         raw = e.getRawShape() if len(e.getRawShape()) > 2 else e.getShape()
         xy = [tuple(c[:2]) for c in raw]
         xy = [c for i, c in enumerate(xy) if i == 0 or math.hypot(c[0] - xy[i - 1][0], c[1] - xy[i - 1][1]) > 0.3]
-        shp = [net.convertXY2LonLat(x, y) for x, y in handles(xy)]
+        shp = [net.convertXY2LonLat(x, y) for x, y in handles(xy, detail)]
         coords = [[lat, lon] for lon, lat in shp]
         coords[0] = node_latlon(net, e.getFromNode().getID())
         coords[-1] = node_latlon(net, e.getToNode().getID())
