@@ -452,7 +452,8 @@ EDIT_HOWTO = """
 - Press **Apply shape changes** under the map. The network is rebuilt and you see the result straight away.
 - **Messy junction** (several small nodes and stub roads, often where divided roads cross): select it and use
   **Clean up this junction** under the map. The parts are outlined in red; press Preview to see it before and after,
-  then Apply. It becomes one junction with fresh turning paths.
+  then Apply. It becomes one compact junction: every arm meets it square-on, a divided road becomes one two-way
+  road just before it, short dead-end stubs go, and the turning paths are drawn fresh.
 - **Arms, lanes and turns:** the table under a selected junction has one row per arm. Change lanes in or out and
   tick the turns allowed (left, through, right, U-turn), press Preview, then Apply.
 
@@ -945,7 +946,12 @@ def junction_cleanup(p, net, n):
     else:
         c2.info("Only this one node was found. A clean-up still redraws its shape and its turning paths from "
                 "scratch. Raise the distance if the junction's other parts were missed.")
-    edit = {"kind": "clean_junction", "nodes": members, "node": nid}
+    o1, o2 = st.columns(2)
+    square = o1.checkbox("Make every arm meet the junction square-on", True, key="jc_square",
+                         help="The last stretch of each road runs straight into the junction. The two one-way roads "
+                              "of a divided road come together into one two-way road just before it.")
+    stubs = o2.checkbox("Remove dead-end stubs shorter than 40 m", True, key="jc_stubs")
+    edit = {"kind": "clean_junction", "nodes": members, "node": nid, "straighten": square, "drop_stubs": stubs}
     b1, b2 = st.columns(2)
     if b1.button("Preview the clean junction", key="jc_prev"):
         with st.spinner("Building a preview"):

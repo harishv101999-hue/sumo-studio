@@ -620,7 +620,7 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
             if any(math.hypot(net.getNode(n).getCoord()[0] - c0[0], net.getNode(n).getCoord()[1] - c0[1]) > 80 for n in ids):
                 probs.append("Warning: nodes %s are more than 80 m apart and were not joined" % ", ".join(ids))
             elif len(ids) >= 2:
-                joins.append((ids, "J_" + "_".join(ids)))
+                joins.append((ids, "J_" + "_".join(ids), None))
             continue
         if k == "clean_junction":
             ids = [n for n in ed.get("nodes", []) if net.hasNode(n)]
@@ -630,9 +630,9 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
             elif any(math.hypot(net.getNode(n).getCoord()[0] - c0[0], net.getNode(n).getCoord()[1] - c0[1]) > 120 for n in ids):
                 probs.append("Warning: nodes %s are more than 120 m apart and were not merged" % ", ".join(ids))
             elif len(ids) >= 2:
-                joins.append((ids, ed.get("new_id") or "C_" + ids[0]))
+                joins.append((ids, ed.get("new_id") or "C_" + ids[0], ed))
             else:
-                resets.append(ids[0])
+                resets.append((ids[0], ed))
             continue
         if k == "junction_turns":
             turn_edits.append(ed)
@@ -671,7 +671,8 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
     nodes_el = {n.get("id"): n for n in nod_t.getroot().iter("node")}
     rejoined = set()      # edges arriving at a joined junction (their connections are recomputed)
     removed_e = set()     # edges inside a joined junction
-    for ids, nid in joins:
+    cleaned = []          # (new node id, clean-up options) for the square-on pass below
+    for ids, nid, ced in joins:
         ids = [i for i in ids if i in nodes_el]
         if len(ids) < 2:
             continue
@@ -687,6 +688,20 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
         nn.set("y", "%.2f" % cy)
         nn.set("type", typ)
         members = set(ids)
+        if ced is not None:
+            # the roads' own lines before the merge: the square-on pass rejoins them after its taper
+            orig = {}
+            for e in edg_t.getroot():
+                if e.tag == "edge" and (e.get("from") in members or e.get("to") in members) and \
+                        not (e.get("from") in members and e.get("to") in members):
+                    if e.get("shape"):
+                        orig[e.get("id")] = [tuple(map(float, q.split(",")[:2])) for q in e.get("shape").split()]
+                    else:
+                        a, b = nodes_el.get(e.get("from")), nodes_el.get(e.get("to"))
+                        if a is not None and b is not None:
+                            orig[e.get("id")] = [(float(a.get("x")), float(a.get("y"))), (float(b.get("x")), float(b.get("y")))]
+            ced = dict(ced, _orig=orig)
+            cleaned.append((nid, ced))
         for e in list(edg_t.getroot()):
             if e.tag != "edge":
                 continue
@@ -711,13 +726,16 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
                 if pts:
                     e.set("shape", " ".join(pts))
     # clean-up of a single junction: automatic shape and fresh connections
-    for nid in resets:
+    for nid, ced in resets:
         if nid in nodes_el:
             for a in ("shape", "customShape", "radius"):
                 nodes_el[nid].attrib.pop(a, None)
         for e in edg_t.getroot().iter("edge"):
             if e.get("to") == nid:
                 rejoined.add(e.get("id"))
+        cleaned.append((nid, ced))
+    for nid, ced in cleaned:
+        _square_on(nod_t, edg_t, nid, ced, rejoined, removed_e, probs)
     # arm table: lane counts and allowed turns, connections written lane by lane
     explicit = []
     for ed in turn_edits:
@@ -829,6 +847,124 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
     if code != 0 or not os.path.exists(out_net):
         raise RuntimeError("netconvert failed while applying shape/split edits:\n" + _errors(out))
     return probs + _warnings(out)
+
+
+def _square_on(nod_t, edg_t, nid, opts, rejoined, removed_e, probs):
+    """Tidy the roads at a cleaned junction (plain XML, in place), so it looks like a hand-drawn one:
+    - short dead-end stubs at the junction are removed;
+    - each arm ends straight and square-on: the last stretch of every road runs along the arm's axis;
+    - the two one-way roads of a divided carriageway share that last stretch, so they meet the junction as
+      one two-way road (lanes side by side, spread to the driving side);
+    - lane ends are cut square at the junction edge, and its corners are rounded."""
+    nodes = {n.get("id"): n for n in nod_t.getroot().iter("node")}
+    if nid not in nodes:
+        return
+    cx, cy = float(nodes[nid].get("x")), float(nodes[nid].get("y"))
+    root = edg_t.getroot()
+
+    def poly(e):
+        if e.get("shape"):
+            return [tuple(map(float, q.split(",")[:2])) for q in e.get("shape").split()]
+        a, b = nodes.get(e.get("from")), nodes.get(e.get("to"))
+        if a is None or b is None:
+            return None
+        return [(float(a.get("x")), float(a.get("y"))), (float(b.get("x")), float(b.get("y")))]
+
+    def length(pts):
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+    def at(pts, d):
+        run = 0.0
+        for a, b in zip(pts, pts[1:]):
+            L = math.hypot(b[0] - a[0], b[1] - a[1])
+            if run + L >= d and L > 0:
+                t = (d - run) / L
+                return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+            run += L
+        return pts[-1]
+    attached = [e for e in root.iter("edge") if nid in (e.get("from"), e.get("to")) and e.get("id") not in removed_e]
+    # 1. dead-end stubs shorter than the set length
+    if opts.get("drop_stubs", True):
+        deg = {}
+        for e in root.iter("edge"):
+            for k in (e.get("from"), e.get("to")):
+                deg[k] = deg.get(k, 0) + 1
+        stub_len = float(opts.get("stub_m", 40))
+        for e in list(attached):
+            other = e.get("to") if e.get("from") == nid else e.get("from")
+            pts = poly(e)
+            rev = [x for x in attached if x is not e and {x.get("from"), x.get("to")} == {e.get("from"), e.get("to")}]
+            if pts and deg.get(other, 0) <= 1 + len(rev) and length(pts) < stub_len:
+                root.remove(e)
+                removed_e.add(e.get("id"))
+                rejoined.add(e.get("id"))
+                attached.remove(e)
+                probs.append("Note: removed the dead-end stub %s at junction %s" % (e.get("id"), nid))
+    if not opts.get("straighten", True):
+        return
+    # 2. arms: roads leaving the junction in about the same direction
+    items = []
+    for e in attached:
+        pts = poly(e)
+        if not pts or len(pts) < 2:
+            continue
+        away = pts if e.get("from") == nid else pts[::-1]
+        o = (opts.get("_orig") or {}).get(e.get("id"))
+        if o and len(o) >= 2:
+            o_away = o if e.get("from") == nid else o[::-1]
+            away = o_away      # the road as it was: its taper rejoins this line
+        L = length(away)
+        rep = at(away, min(80.0, 0.6 * L))
+        b = math.atan2(rep[1] - cy, rep[0] - cx)
+        items.append({"e": e, "away": away, "len": L, "b": b})
+    arms = []
+    for it in sorted(items, key=lambda t: t["b"]):
+        for a in arms:
+            if abs((math.degrees(it["b"] - a["b"]) + 180) % 360 - 180) <= 25:
+                a["items"].append(it)
+                break
+        else:
+            arms.append({"b": it["b"], "items": [it]})
+    for a in arms:
+        ux = sum(math.cos(i["b"]) for i in a["items"])
+        uy = sum(math.sin(i["b"]) for i in a["items"])
+        n = math.hypot(ux, uy) or 1.0
+        ux, uy = ux / n, uy / n
+        short = min(i["len"] for i in a["items"])
+        d_axis = min(25.0, 0.45 * short)
+        divided = len({i["e"].get("id") for i in a["items"]}) >= 2 and not any(
+            {x["e"].get("from"), x["e"].get("to")} == {y["e"].get("from"), y["e"].get("to")}
+            for x in a["items"] for y in a["items"] if x is not y)
+        for i in a["items"]:
+            away = i["away"]
+            # how far this road lies off the arm's axis decides how long the taper back to it is
+            px, py = at(away, min(d_axis + 30, i["len"]))
+            off = abs((px - cx) * (-uy) + (py - cy) * ux)
+            keep_from = d_axis + max(12.0, 3.0 * off)
+            if i["len"] <= keep_from + 3:
+                new = [away[0], away[-1]]
+            else:
+                run, k = 0.0, len(away) - 1
+                for j in range(1, len(away)):
+                    run += math.hypot(away[j][0] - away[j - 1][0], away[j][1] - away[j - 1][1])
+                    if run > keep_from + 0.5:
+                        k = j
+                        break
+                # back on the road's own line at keep_from, then the road as it was
+                new = [(cx, cy), (cx + ux * d_axis, cy + uy * d_axis), at(away, keep_from)] + away[k:]
+            e = i["e"]
+            pts = new if e.get("from") == nid else new[::-1]
+            e.set("shape", " ".join("%.2f,%.2f" % q for q in pts))
+            if divided or e.get("spreadType") == "center":
+                # one-way roads that now share a stretch: lanes side by side, not on top of each other
+                if divided:
+                    e.set("spreadType", "right")
+            for ln in list(e):
+                if ln.tag == "lane" and ln.get("shape"):
+                    ln.attrib.pop("shape")
+            rejoined.add(e.get("id"))
+    for a in ("shape", "customShape"):
+        nodes[nid].attrib.pop(a, None)
 
 
 # --------------------------------------------------------------------------- junction clean-up
