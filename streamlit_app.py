@@ -485,7 +485,10 @@ STUDIO_HOWTO = """
 - **Break a link near a junction:** select the junction and use *Break every link … m from here*, or select one
   link and break it a chosen distance from either end.
 - **Break a junction into link ends:** select it and press *Break junction into link ends*. Every road gets its own
-  end a few metres back, so you can move the ends and join or link them again.
+  end clear of the old junction area, ringed in green, and the editor switches to Move junction: drag an orange square
+  to move that link end, and its link follows. Join or link the ends again when they are where you want them.
+- **Background map:** *Background map* in the top bar switches between Satellite, Street map and Off. In Move junction
+  every junction shows a square at its centre, so junctions close together can each be grabbed.
 - **Merge:** with the Merge tool (or Shift+click) pick the junction nodes that belong together, then *Merge into one
   junction* in the panel. **Merge all…** (top bar) merges every group of nodes joined by short roads, across the
   whole network.

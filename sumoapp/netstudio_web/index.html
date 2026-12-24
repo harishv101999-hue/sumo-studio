@@ -202,7 +202,7 @@ footer .grow{flex:1;overflow:hidden;text-overflow:ellipsis}
     <button class="btn" id="btnFit" title="Fit network (F)">Fit</button>
     <button class="btn" id="btnUndo" title="Undo last edit (Ctrl+Z)" disabled>Undo</button>
     <button class="btn" id="btnMergeAll" title="Merge every group of junction nodes that sit close together">Merge all…</button>
-    <label class="tog" title="Draw satellite photos under the network"><input type="checkbox" id="oSat"> Satellite</label>
+    <label class="tog" for="oMap" title="Map under the network">Background map</label><select id="oMap"><option value="sat" selected>Satellite</option><option value="street">Street map</option><option value="off">Off</option></select>
     <label class="tog" title="Rebuild the network with netconvert a moment after each change"><input type="checkbox" id="oLive" checked> Live rebuild</label>
     <label class="tog" for="oBend" title="How many squares a link shows in Reshape edge">Bend squares</label><select id="oBend"><option value="fewer">Fewer</option><option value="normal" selected>Normal</option><option value="more">More</option><option value="all">Every point</option></select>
     <button class="btn primary" id="btnApply" title="Rebuild the network with your edits" disabled>Apply</button>
@@ -261,7 +261,7 @@ function toast(msg, ms=2600){ const t=$('#toast'); t.textContent=msg; t.classLis
 const S = {
   net:null, netName:'', routes:null, routesName:'',
   view:{cx:0, cy:0, s:1}, sel:null, hover:null, mode:'select',
-  opts:{edgeIds:true, juncMode:'zoom', jText:'name', streetNames:true, conns:false, internal:false, live:true, sat:false, bend:'normal'}, group:new Set(), pins:new Map(), liveSet:null, liveCache:new Map(),
+  opts:{edgeIds:true, juncMode:'zoom', jText:'name', streetNames:true, conns:false, internal:false, live:true, sat:true, mapKind:'sat', bend:'normal'}, group:new Set(), pins:new Map(), liveSet:null, liveCache:new Map(),
   colorBy:'none', edits:newEdits(), hist:[], derived:null,
   tls:null, routeHL:null, measure:[], connA:null, hlConn:null, hlLink:-1,
   adds:null, addShow:{stops:true,parking:true,pois:true,polys:true,signs:true}, addVer:0, addTag:null, addFilter:'',
@@ -698,7 +698,7 @@ function render(){
     if(tlActive){ for(const c of net.tlsConns.get(S.tls.tl)){ if(c.j===jSel.id||S.derived.delSet.has(c.key)) continue; drawConn(c, SIG[st[c.linkIndex]]||C.muted, 2.2, false); } }
   }
   // edits preview: moved nodes and reshaped edges
-  drawEditPreview(); drawLinks(); drawGroup();
+  drawEditPreview(); drawLinks(); drawGroup(); drawHandles();
   // connect mode first pick
   if(S.connA){ highlightItem({kind:'edge',edge:S.connA.edge,lane:S.connA},C.ok,0.8); }
   // labels
@@ -824,13 +824,13 @@ function inPoly(x,y,sh){ let c=false; for(let i=0,j=sh.length-2;i<sh.length;j=i,
 function pick(px,py,opts={}){
   const net=S.net; if(!net) return null; if(!opts.noNew){ const nn=pickNew(px,py); if(nn) return nn; } if(!opts.noAdd){ const a=pickAdd(px,py,false); if(a) return a; } const x=wx(px),y=wy(py),s=S.view.s; const tol=7/s;
   const cand=queryGrid(net,x-tol,y-tol,x+tol,y+tol);
-  let bestL=null,bd=Infinity, bestJ=null, bj=Infinity, bestI=null, bi=Infinity;
+  let bestL=null,bd=Infinity, bestJ=null, bj=Infinity, bestI=null, bi=Infinity, bjIn=false;
   for(const it of cand){
     if(it.lanes){ const internal=it.func!=='normal'; if(internal && !(S.opts.internal && s>1)) continue; if(S.edits.edgeDel.has(it.id)&&!internal){}
       for(const l of it.lanes){ if(!l.shape) continue; const d=distSeg(x,y,l.shape); const lim=Math.max(tol,l.width/2); if(d<lim){ if(internal){ if(d<bi){bi=d;bestI=l;} } else if(d<bd){bd=d;bestL=l;} } } }
-    else if(it.type!==undefined && !opts.noJunction){ if(it.type==='internal') continue; const inside=it.shape&&s>0.25?inPoly(x,y,it.shape):false; const d=inside?0:Math.hypot(x-it.x,y-it.y); const lim=Math.max(tol*1.2, inside?1:0); if((inside||d<lim)&&d<bj){ bj=d; bestJ=it; } }
+    else if(it.type!==undefined && !opts.noJunction){ if(it.type==='internal') continue; const inside=it.shape&&s>0.25?inPoly(x,y,it.shape):false; const pp=nodePos(it); const dc=Math.hypot(x-pp.x,y-pp.y); const lim=Math.max(tol*1.4, 9/s); if((inside||dc<lim)&&dc<bj){ bj=dc; bestJ=it; bjIn=inside||dc<lim*0.7; } }
   }
-  if(bestJ && (bj===0 || bj<bd)) return {kind:'junction', j:bestJ};
+  if(bestJ && (bjIn || bj<bd)) return {kind:'junction', j:bestJ};
   if(bestL) return {kind:'edge', edge:bestL.edge, lane:bestL};
   if(bestJ) return {kind:'junction', j:bestJ};
   if(bestI) return {kind:'internal', lane:bestI};
@@ -2111,9 +2111,9 @@ function moveVertex(d,e,g,x,y){
 
 // ---- satellite photos under the network
 const TILES=new Map();
-function tileImg(z,x,y){ const k=z+'/'+x+'/'+y; let t=TILES.get(k); if(t) return t;
+function tileImg(z,x,y,kind){ const k=kind+'/'+z+'/'+x+'/'+y; let t=TILES.get(k); if(t) return t;
   const img=new Image(); t={img,ok:false}; img.onload=()=>{ t.ok=true; draw(); }; img.onerror=()=>{ t.bad=true; };
-  img.src=`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
+  img.src=`https://server.arcgisonline.com/ArcGIS/rest/services/${kind==='street'?'World_Street_Map':'World_Imagery'}/MapServer/tile/${z}/${y}/${x}`;
   TILES.set(k,t); if(TILES.size>600){ const first=TILES.keys().next().value; TILES.delete(first); } return t; }
 const lon2t=(lon,z)=>(lon+180)/360*2**z, lat2t=(lat,z)=>{ const r=lat*Math.PI/180; return (1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*2**z; };
 const t2lon=(x,z)=>x/2**z*360-180, t2lat=(y,z)=>{ const n=Math.PI-2*Math.PI*y/2**z; return 180/Math.PI*Math.atan(0.5*(Math.exp(n)-Math.exp(-n))); };
@@ -2126,15 +2126,35 @@ function drawTiles(){
   const x0=Math.floor(Math.min(...xs)), x1=Math.floor(Math.max(...xs)), y0=Math.floor(Math.min(...ys)), y1=Math.floor(Math.max(...ys));
   if((x1-x0+1)*(y1-y0+1)>140) return;
   for(let x=x0;x<=x1;x++) for(let y=y0;y<=y1;y++){
-    const t=tileImg(z,x,y); if(!t.ok) continue;
+    const t=tileImg(z,x,y,S.opts.mapKind); if(!t.ok) continue;
     const P=(tx,ty)=>{ const q=llToNet(t2lon(tx,z),t2lat(ty,z)); return [sx(q[0]),sy(q[1])]; };
     const a=P(x,y), b=P(x+1,y), d=P(x,y+1);
     ctx.setTransform(dpr*(b[0]-a[0])/256,dpr*(b[1]-a[1])/256,dpr*(d[0]-a[0])/256,dpr*(d[1]-a[1])/256,dpr*a[0],dpr*a[1]);
     ctx.drawImage(t.img,0,0,256.6,256.6);
   }
   ctx.setTransform(dpr,0,0,dpr,0,0);
-  ctx.globalAlpha=0.28; ctx.fillStyle=C['map-bg']; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1;
+  ctx.globalAlpha=S.opts.mapKind==='street'?0.35:0.18; ctx.fillStyle=C['map-bg']; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1;
 }
+
+// ---- a square at every junction centre in Move junction (and at link ends when zoomed in), so close
+//      junctions can each be seen and grabbed; the ends a break made are ringed until the next edit
+function drawHandles(){
+  if(!S.net) return; const s=S.view.s; const move=S.mode==='move'||S.mode==='merge';
+  if(!move&&s<1.2&&!(S.flash&&S.flash.length)) return;
+  const vx0=wx(0)-20/s, vx1=wx(W)+20/s, vy0=wy(H)-20/s, vy1=wy(0)+20/s; let n=0;
+  ctx.save(); ctx.lineWidth=1.5;
+  for(const j of S.net.junctions.values()){ if(j.type==='internal') continue; const p=nodePos(j); if(p.x<vx0||p.x>vx1||p.y<vy0||p.y>vy1) continue;
+    const end=j.type==='dead_end'; if(!move&&!end) continue; if(++n>4000) break;
+    const x=sx(p.x), y=sy(p.y), h=end?5:4.5;
+    ctx.fillStyle=end?C.accent:C.panel; ctx.strokeStyle=end?C.panel:C.accent; ctx.fillRect(x-h,y-h,2*h,2*h); ctx.strokeRect(x-h,y-h,2*h,2*h); }
+  if(S.flash&&S.flash.length){ ctx.strokeStyle=C.ok; ctx.lineWidth=2.5; for(const id of S.flash){ const j=S.net.junctions.get(id); if(!j) continue; const p=nodePos(j); ctx.beginPath(); ctx.arc(sx(p.x),sy(p.y),11,0,7); ctx.stroke(); } }
+  ctx.restore(); }
+function afterBreak(jid){
+  const ends=[...S.net.junctions.keys()].filter(k=>k.startsWith(jid+'_end')); if(!ends.length) return;
+  S.flash=ends; S.sel=null; setMode('move');
+  let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity; for(const id of ends){ const j=S.net.junctions.get(id); x0=Math.min(x0,j.x); y0=Math.min(y0,j.y); x1=Math.max(x1,j.x); y1=Math.max(y1,j.y); }
+  zoomTo(x0-25,y0-25,x1+25,y1+25,40); renderPanel(); draw();
+  toast(`${jid} is now ${ends.length} separate link ends (ringed in green). Drag an orange square to move a link end; its link follows.`,8000); }
 
 // ---- merge group
 function toggleGroup(id){ if(S.group.has(id)) S.group.delete(id); else S.group.add(id); setHint(); renderPanel(); draw();
@@ -2191,7 +2211,7 @@ function nsAction(t){
   if(op==='apply') sendEdits([]);
   else if(op==='breakNear'){ ST.brk=+$('#nsBrk').value; breakNear(v,ST.brk); }
   else if(op==='breakEdge'){ ST.brkE=+$('#nsBrkE').value; breakEdge(v,t.dataset.end,ST.brkE); }
-  else if(op==='breakJ') sendEdits([{kind:'break_junction',node:v}],`Breaking ${v} into link ends…`);
+  else if(op==='breakJ'){ ST.afterBreak=v; sendEdits([{kind:'break_junction',node:v}],`Breaking ${v} into link ends…`); }
   else if(op==='grp') toggleGroup(v);
   else if(op==='clearGroup'){ S.group.clear(); setHint(); renderPanel(); draw(); }
   else if(op==='mergeGroup'||op==='cleanGroup'){ const ids=[...S.group]; if(ids.length<2) return; sendEdits([{kind:op==='mergeGroup'?'join_nodes':'clean_junction',nodes:ids}],`Merging ${ids.length} junctions…`); S.group.clear(); }
@@ -2237,7 +2257,8 @@ async function onArgs(a){
     catch(err){ showOverlay('Could not read the network',String(err.message||err),0); console.error(err); } }
   if(ST.pending&&(a.ack_seq||0)>=ST.pending.seq){ const p=ST.pending; ST.pending=null; showBusy(false);
     if(a.error){ if(S.opts.live){ S.opts.live=false; $('#oLive').checked=false; } toast(a.error+(p.patch?' Live rebuild is paused: undo the edit or change it, then press Apply.':''),10000); }
-    else if(p.patch&&!changed&&netEditCount()>0){ S.edits=newEdits(); S.hist=[]; editsChanged(); } }
+    else if(p.patch&&!changed&&netEditCount()>0){ S.edits=newEdits(); S.hist=[]; editsChanged(); }
+    if(!a.error&&ST.afterBreak){ const jb=ST.afterBreak; ST.afterBreak=null; afterBreak(jb); } else ST.afterBreak=null; }
   if(a.message&&a.msg_token!==ST.msgToken){ ST.msgToken=a.msg_token; if(!a.error) toast(a.message,6000); }
   if(a.select&&a.select.token!==ST.selToken&&S.net){ ST.selToken=a.select.token;
     const it=a.select.kind==='node'?(S.net.junctions.has(a.select.id)?{kind:'junction',j:S.net.junctions.get(a.select.id)}:null):(S.net.edges.has(a.select.id)?{kind:'edge',edge:S.net.edges.get(a.select.id),lane:null}:null);
@@ -2250,7 +2271,9 @@ $('#btnApply').addEventListener('click',()=>sendEdits([]));
 $('#btnMergeAll').addEventListener('click',()=>{ if(!S.net) return; select(null); setTab('inspect'); setTimeout(()=>{ const i=$('#nsDist'); if(i){ i.focus(); i.select(); } },60); });
 $('#oBend').addEventListener('change',e=>{ S.opts.bend=e.target.value; draw(); });
 $('#oLive').addEventListener('change',e=>{ S.opts.live=e.target.checked; if(S.opts.live) scheduleLive(); updateButtons(); });
-$('#oSat').addEventListener('change',e=>{ S.opts.sat=e.target.checked; if(S.opts.sat&&S.net&&!S.net.proj) toast('This network has no map position, so no photos can be drawn.'); draw(); });
+$('#oMap').addEventListener('change',e=>{ S.opts.mapKind=e.target.value; S.opts.sat=e.target.value!=='off'; try{ localStorage.setItem('sns:map',e.target.value); }catch(_){}
+  if(S.opts.sat&&S.net&&!S.net.proj) toast('This network has no map position, so no background map can be drawn.'); draw(); });
+try{ const v=localStorage.getItem('sns:map'); if(v&&$('#oMap').querySelector(`option[value="${v}"]`)){ $('#oMap').value=v; S.opts.mapKind=v; S.opts.sat=v!=='off'; } }catch(_){}
 showOverlay('Loading the network…','Reading the project\'s network.',0.05);
 stPost({type:'streamlit:componentReady',apiVersion:1});
 

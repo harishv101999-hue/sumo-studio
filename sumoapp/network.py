@@ -653,7 +653,18 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
         k = ed["kind"]
         if k == "break_junction":
             if net.hasNode(ed.get("node", "")):
-                breaks.append(ed)
+                # how far the junction area reaches: the ends go clear of it, so each one can be seen and picked
+                nd = net.getNode(ed["node"])
+                cx_, cy_ = nd.getCoord()
+                r = 0.0
+                for e_ in list(nd.getIncoming()) + list(nd.getOutgoing()):
+                    if e_.getFunction() == "internal":
+                        continue
+                    for ln in e_.getLanes():
+                        sh = ln.getShape()
+                        q = sh[-1] if e_.getToNode() == nd else sh[0]
+                        r = max(r, math.hypot(q[0] - cx_, q[1] - cy_))
+                breaks.append(dict(ed, _radius=r))
             else:
                 probs.append("Warning: junction %s not found to break" % ed.get("node"))
             continue
@@ -942,7 +953,9 @@ def _break_junction(nod_t, edg_t, nodes_el, ed, rejoined, probs):
             run += L
         return pts[-2:]
 
-    gap = float(ed.get("gap", 4.0))
+    # each end sits clear of the old junction area (its radius plus 6 m, at least 10 m), but never more than
+    # 45 % along a short link, so the link keeps a visible length
+    gap = float(ed.get("gap") or max(10.0, float(ed.get("_radius", 0)) + 6.0))
     arms = {}
     for e in list(root):
         if e.tag != "edge":
@@ -965,7 +978,7 @@ def _break_junction(nod_t, edg_t, nodes_el, ed, rejoined, probs):
         if e0.get("to") == nid:
             p0 = p0[::-1]
         length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(p0, p0[1:]))
-        d = min(gap, 0.3 * length)
+        d = min(gap, 0.45 * length)
         cut = cut_start([(jx, jy)] + p0[1:], d)
         ex, ey = cut[0]
         new_id = "%s_end%d" % (nid, k + 1)
