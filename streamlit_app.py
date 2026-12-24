@@ -462,8 +462,149 @@ Every change is listed at the bottom of the page, where you can undo it too.
 
 
 def net_edit(p):
-    from sumoapp import laneview, mapedit
     net = p.net()
+    view = st.radio("Editor", ["Network editor", "Map editor (satellite map with bend squares)"], horizontal=True,
+                    key="ne_view", help="Both edit the same network. The network editor works like SUMO netedit, with "
+                    "changes drawn live; the map editor is the earlier one over the satellite map.")
+    if view.startswith("Network"):
+        studio_edit(p, net)
+    else:
+        map_edit(p, net)
+    net_edit_common(p, net)
+
+
+STUDIO_HOWTO = """
+**How to use the network editor** (it works like SUMO netedit)
+- **Tools** are along the top: Select (V), Move junction (M), Reshape edge (S), Connect (C), Split link (B),
+  Merge (J), Draw link (L) and Measure (D). Scroll to zoom, drag empty map to pan, F fits the whole network.
+- **Move junction:** drag a junction, or grab any point of a link and drag it to bend the link. The lanes and
+  the junction move with the mouse, and the network is rebuilt a moment after you let go (*Live rebuild*).
+  Untick Live rebuild to collect several edits and press **Apply** yourself.
+- **Reshape edge:** select a link, then drag its square points, drag the line to add a point, double-click a point
+  to remove it.
+- **Break a link near a junction:** select the junction and use *Break every link … m from here*, or select one
+  link and break it a chosen distance from either end.
+- **Break a junction into link ends:** select it and press *Break junction into link ends*. Every road gets its own
+  end a few metres back, so you can move the ends and join or link them again.
+- **Merge:** with the Merge tool (or Shift+click) pick the junction nodes that belong together, then *Merge into one
+  junction* in the panel. **Merge all…** (top bar) merges every group of nodes joined by short roads, across the
+  whole network.
+- **Inspect** (right panel) shows lanes, turns and signals of what you select. Clean-up, and the table of arms,
+  lanes and turns, for a selected junction are under the editor. **Undo** (Ctrl+Z) takes back the last change, also
+  after a rebuild. Every change is listed at the bottom of the page.
+"""
+
+
+def studio_edit(p, net):
+    from sumoapp import netstudio
+    ss = st.session_state
+    with st.expander("How to use the network editor", expanded=not p.cfg.get("base_edits")):
+        st.markdown(STUDIO_HOWTO)
+    stt = ss.setdefault("ns_state", {"ack": 0, "error": None, "msg": None, "msg_token": 0})
+    height = ss.get("ns_height", 760)
+    sel = ss.get("edit_sel")
+    if sel and not ((sel["kind"] == "road" and net.hasEdge(sel["id"])) or (sel["kind"] == "node" and net.hasNode(sel["id"]))):
+        sel = None
+    select = {"kind": sel["kind"], "id": sel["id"], "token": "%s:%s" % (sel["kind"], sel["id"])} if sel else None
+    val = netstudio.editor(p.base_net, key="netstudio", height=height, ack_seq=stt["ack"], error=stt["error"],
+                           message=stt["msg"], msg_token=stt["msg_token"], select=select,
+                           n_edits=len(p.cfg.get("base_edits", [])))
+    if isinstance(val, dict) and val.get("seq", 0) > ss.get("ns_done", 0):
+        ss["ns_done"] = val["seq"]
+        s2 = val.get("sel")
+        if s2 and s2.get("id"):
+            if s2["kind"] == "node" and net.hasNode(s2["id"]):
+                ss["edit_sel"] = {"kind": "node", "id": s2["id"], "click": list(mapedit_ll(net, s2["id"]))}
+            elif s2["kind"] == "road" and net.hasEdge(s2["id"]):
+                e = net.getEdge(s2["id"])
+                shp = e.getShape()
+                x, y = shp[len(shp) // 2]
+                lon, lat = net.convertXY2LonLat(x, y)
+                ss["edit_sel"] = {"kind": "road", "id": s2["id"], "click": [lat, lon]}
+        elif "sel" in val:
+            ss.pop("edit_sel", None)
+        if val.get("actions"):
+            msg, err = studio_apply(p, net, val["actions"])
+            stt.update(ack=val["seq"], error=err, msg=msg or err, msg_token=val["seq"])
+            st.rerun()
+        sel = ss.get("edit_sel")
+    if stt.get("error"):
+        st.error(stt["error"])
+    c1, c2 = st.columns([1, 3])
+    c1.select_slider("Editor height", [560, 660, 760, 900, 1050], value=height, key="ns_height")
+    if not sel:
+        c2.caption("Select a junction or a link in the editor to see its settings here.")
+        return
+    net = p.net()
+    if sel["kind"] == "road" and net.hasEdge(sel["id"]):
+        road_panel(p, net, sel)
+    elif sel["kind"] == "node" and net.hasNode(sel["id"]):
+        junction_panel(p, net, sel)
+
+
+def studio_apply(p, net, actions):
+    """Store the editor's actions as base edits and rebuild. Returns (message, error)."""
+    edits = p.cfg.setdefault("base_edits", [])
+    before = [dict(e) for e in edits]
+    msgs, merge_all = [], None
+    for a in actions:
+        k = a.get("kind")
+        if k == "undo":
+            if edits:
+                msgs.append("Undid: " + describe_edit(edits.pop()))
+        elif k == "patch":
+            files = {f: t for f, t in (a.get("files") or {}).items() if f in ("nod", "edg", "con", "tll") and t}
+            if files:
+                edits.append({"kind": "patch", "files": files, "summary": str(a.get("summary") or "editor changes")[:200]})
+        elif k == "break_junction" and net.hasNode(a.get("node", "")):
+            edits.append({"kind": "break_junction", "node": a["node"]})
+            msgs.append("Junction %s broken into link ends." % a["node"])
+        elif k in ("join_nodes", "clean_junction"):
+            ids = [n for n in a.get("nodes", []) if net.hasNode(n)]
+            if len(ids) >= 2:
+                if k == "join_nodes":
+                    edits.append({"kind": "join_nodes", "nodes": ids})
+                else:
+                    edits.append({"kind": "clean_junction", "nodes": ids, "node": ids[0], "straighten": True,
+                                  "drop_stubs": True})
+                msgs.append("%d junctions merged into one." % len(ids))
+        elif k == "join_all":
+            d = max(3.0, min(60.0, float(a.get("dist", 15))))
+            edits.append({"kind": "join_all", "dist": d, "tidy": bool(a.get("tidy"))})
+            merge_all = (d, len([n for n in net.getNodes()]))
+    if edits == before:
+        return (" ".join(msgs) or "Nothing changed."), None
+    try:
+        p.save()
+        w = p.rebuild_base()
+        p.invalidate_demand()
+    except Exception as exc:
+        p.cfg["base_edits"] = before
+        p.save()
+        try:
+            p.rebuild_base()
+        except Exception:
+            pass
+        return None, "netconvert could not apply that change, so it was not kept. " + str(exc).splitlines()[0][:300]
+    if merge_all:
+        after = len(p.net().getNodes())
+        merged = merge_all[1] - after
+        if merged <= 0:
+            p.cfg["base_edits"] = [e for e in p.cfg["base_edits"] if e is not edits[-1]] if edits else []
+            p.save()
+            p.rebuild_base()
+            msgs.append("No junction nodes closer than %.0f m were found, so nothing was merged." % merge_all[0])
+        else:
+            p.cfg["base_edits"][-1]["merged"] = merged
+            p.save()
+            msgs.append("Merged split junctions: %d fewer junction nodes (%d before, %d now)." % (merged, merge_all[1], after))
+    note = [x for x in (w or []) if x.startswith("Note:")]
+    msgs.append("Network rebuilt. Rebuild the demand (step 3) before running.")
+    return " ".join(msgs + note), None
+
+
+def map_edit(p, net):
+    from sumoapp import laneview, mapedit
     with st.expander("How to edit (read this first)", expanded=not p.cfg.get("base_edits")):
         st.markdown(EDIT_HOWTO)
     sel = st.session_state.get("edit_sel")
@@ -492,6 +633,8 @@ def net_edit(p):
     else:
         junction_panel(p, net, sel)
 
+
+def net_edit_common(p, net):
     with st.expander("All roads as a table (lanes, speed, closures for many roads at once)"):
         et = network.edge_table(net)
         et["closed"] = False
@@ -550,6 +693,10 @@ def describe_edit(e):
                                    if len(e.get("nodes", [])) > 1 else "Junction %s redrawn" % e.get("node")),
         "junction_turns": lambda: "Junction %s: arms, lanes and turns set" % e.get("node"),
         "split_edge": lambda: "Road %s split at new junction %s" % (e["edge"], e.get("node")),
+        "patch": lambda: "Network editor: %s" % e.get("summary", "changes"),
+        "break_junction": lambda: "Junction %s broken into link ends" % e.get("node"),
+        "join_all": lambda: "Split junctions merged across the network (roads under %.0f m%s)" % (
+            e.get("dist", 15), ", %d nodes fewer" % e["merged"] if e.get("merged") else ""),
     }.get(k, lambda: str(e))()
 
 

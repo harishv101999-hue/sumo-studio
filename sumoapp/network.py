@@ -374,7 +374,8 @@ def tls_link_edges(net, tls_id):
 
 
 # --------------------------------------------------------------------------- edits
-EDIT_KINDS = ["lanes", "speed", "width", "node_shape", "clean_junction", "junction_turns", "close", "add_link", "node_type", "move_node", "edge_shape", "join_nodes", "split_edge"]
+EDIT_KINDS = ["lanes", "speed", "width", "node_shape", "clean_junction", "junction_turns", "close", "add_link", "node_type",
+              "move_node", "edge_shape", "join_nodes", "split_edge", "patch", "break_junction", "join_all"]
 
 
 def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
@@ -543,7 +544,33 @@ def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
     return join_warn + _warnings(out)
 
 
-GEOMETRY_KINDS = ("edge_shape", "split_edge", "join_nodes", "clean_junction", "junction_turns")
+GEOMETRY_KINDS = ("edge_shape", "split_edge", "join_nodes", "clean_junction", "junction_turns", "break_junction",
+                  "join_all")
+# edits after which node and road ids can change, so they end a run of edits applied together
+ID_CHANGING = ("join_nodes", "clean_junction", "break_junction", "join_all")
+
+
+def _apply_raw_patch(src_net, ed, out_net, lefthand=True, log=None):
+    """{"kind": "patch", "files": {"nod": xml, "edg": xml, "con": xml, "tll": xml}} from the network editor,
+    in the network's own x/y coordinates, applied with netconvert -s."""
+    tmp = tempfile.mkdtemp(prefix="nspatch_")
+    cmd = [env.binary("netconvert"), "-s", src_net]
+    for k, opt in (("nod", "-n"), ("edg", "-e"), ("con", "-x"), ("tll", "-i")):
+        txt = (ed.get("files") or {}).get(k)
+        if txt and txt.strip():
+            f = os.path.join(tmp, "patch.%s.xml" % k)
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(txt)
+            cmd += [opt, f]
+    if len(cmd) == 3:
+        if os.path.abspath(src_net) != os.path.abspath(out_net):
+            shutil.copyfile(src_net, out_net)
+        return []
+    cmd += ["-o", out_net] + base_options(lefthand, patch=True)
+    code, out = env.run(cmd, log=log)
+    if code != 0 or not os.path.exists(out_net):
+        raise RuntimeError("netconvert could not apply the editor's changes:\n" + _errors(out))
+    return _warnings(out)
 
 
 def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
@@ -564,19 +591,25 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     through a plain-XML round trip, because netconvert cannot patch those.
     """
     edits = list(edits or [])
-    if not any(e.get("kind") in GEOMETRY_KINDS for e in edits):
+    if not any(e.get("kind") in GEOMETRY_KINDS or e.get("kind") == "patch" for e in edits):
         return _apply_patch(src_net, edits, out_net, lefthand, log)
     # edits run in the order they were made: runs of road/node edits as one patch, runs of shape edits as one
     # plain-XML round trip; a merge ends a run, because it changes node and road ids for the edits after it
     steps, cur, cur_geo = [], [], None
     for e in edits:
+        if e.get("kind") == "patch":   # the network editor's own patch files: a step of their own
+            if cur:
+                steps.append((cur_geo, cur))
+                cur = []
+            steps.append(("raw", [e]))
+            continue
         g = e.get("kind") in GEOMETRY_KINDS
         if cur and g != cur_geo:
             steps.append((cur_geo, cur))
             cur = []
         cur.append(e)
         cur_geo = g
-        if e.get("kind") in ("join_nodes", "clean_junction"):
+        if e.get("kind") in ID_CHANGING:
             steps.append((cur_geo, cur))
             cur = []
     if cur:
@@ -585,7 +618,10 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     w, src = [], src_net
     for i, (g, ch) in enumerate(steps):
         dst = out_net if i == len(steps) - 1 else os.path.join(tmp, "stage%d.net.xml" % (i + 1))
-        w += (_apply_geometry if g else _apply_patch)(src, ch, dst, lefthand, log)
+        if g == "raw":
+            w += _apply_raw_patch(src, ch[0], dst, lefthand, log)
+        else:
+            w += (_apply_geometry if g else _apply_patch)(src, ch, dst, lefthand, log)
         src = dst
     return w
 
@@ -612,8 +648,32 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
                 return o
         return None
     probs = []
+    breaks = []
     for ed in edits:
         k = ed["kind"]
+        if k == "break_junction":
+            if net.hasNode(ed.get("node", "")):
+                breaks.append(ed)
+            else:
+                probs.append("Warning: junction %s not found to break" % ed.get("node"))
+            continue
+        if k == "join_all":
+            taken = {i for ids_, _n, _c in joins for i in ids_}
+            dist = float(ed.get("dist", 15))
+            for n in net.getNodes():
+                nid0 = n.getID()
+                if nid0 in taken or n.getType() == "internal":
+                    continue
+                ids, _inner = junction_cluster(net, nid0, dist)
+                ids = [i for i in ids if i not in taken]
+                if len(ids) >= 2:
+                    taken.update(ids)
+                    if ed.get("tidy"):
+                        joins.append((ids, "C_" + ids[0], {"kind": "clean_junction", "nodes": ids, "node": ids[0],
+                                                           "straighten": True, "drop_stubs": True}))
+                    else:
+                        joins.append((ids, "J_" + "_".join(ids)[:60], None))
+            continue
         if k == "join_nodes":
             ids = [n for n in ed.get("nodes", []) if net.hasNode(n)]
             c0 = net.getNode(ids[0]).getCoord() if ids else (0, 0)
@@ -734,6 +794,8 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
             if e.get("to") == nid:
                 rejoined.add(e.get("id"))
         cleaned.append((nid, ced))
+    for ed in breaks:
+        _break_junction(nod_t, edg_t, nodes_el, ed, rejoined, probs)
     for nid, ced in cleaned:
         _square_on(nod_t, edg_t, nid, ced, rejoined, removed_e, probs)
     # arm table: lane counts and allowed turns, connections written lane by lane
@@ -847,6 +909,87 @@ def _apply_geometry(src_net, edits, out_net, lefthand=True, log=None):
     if code != 0 or not os.path.exists(out_net):
         raise RuntimeError("netconvert failed while applying shape/split edits:\n" + _errors(out))
     return probs + _warnings(out)
+
+
+def _break_junction(nod_t, edg_t, nodes_el, ed, rejoined, probs):
+    """Break a junction into separate link ends (like netedit's "split junction"): every road that met there
+    gets its own end node a few metres back along its line; the two directions of a two-way road share it.
+    The junction node is removed, so no turns are left there until the ends are joined or linked again."""
+    import xml.etree.ElementTree as ET
+    nid = ed.get("node")
+    if nid not in nodes_el:
+        probs.append("Warning: junction %s not found to break" % nid)
+        return
+    jx, jy = float(nodes_el[nid].get("x")), float(nodes_el[nid].get("y"))
+    root = edg_t.getroot()
+
+    def poly(e):
+        if e.get("shape"):
+            return [tuple(map(float, q.split(",")[:2])) for q in e.get("shape").split()]
+        a, b = nodes_el.get(e.get("from")), nodes_el.get(e.get("to"))
+        if a is None or b is None:
+            return None
+        return [(float(a.get("x")), float(a.get("y"))), (float(b.get("x")), float(b.get("y")))]
+
+    def cut_start(pts, d):
+        run = 0.0
+        for i in range(1, len(pts)):
+            (ax, ay), (bx, by) = pts[i - 1], pts[i]
+            L = math.hypot(bx - ax, by - ay)
+            if run + L >= d and L > 0:
+                t = (d - run) / L
+                return [(ax + (bx - ax) * t, ay + (by - ay) * t)] + pts[i:]
+            run += L
+        return pts[-2:]
+
+    gap = float(ed.get("gap", 4.0))
+    arms = {}
+    for e in list(root):
+        if e.tag != "edge":
+            continue
+        f, t = e.get("from"), e.get("to")
+        if f == nid and t == nid:
+            root.remove(e)
+            continue
+        if f == nid or t == nid:
+            arms.setdefault(t if f == nid else f, []).append(e)
+    if not arms:
+        probs.append("Warning: junction %s has no roads to break" % nid)
+        return
+    for k, (other, es) in enumerate(sorted(arms.items())):
+        # the arm's line, oriented away from the junction
+        e0 = es[0]
+        p0 = poly(e0)
+        if not p0:
+            continue
+        if e0.get("to") == nid:
+            p0 = p0[::-1]
+        length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(p0, p0[1:]))
+        d = min(gap, 0.3 * length)
+        cut = cut_start([(jx, jy)] + p0[1:], d)
+        ex, ey = cut[0]
+        new_id = "%s_end%d" % (nid, k + 1)
+        nn = ET.SubElement(nod_t.getroot(), "node")
+        nn.set("id", new_id)
+        nn.set("x", "%.2f" % ex)
+        nn.set("y", "%.2f" % ey)
+        for e in es:
+            pts = poly(e)
+            outward = e.get("from") == nid
+            line = pts if outward else pts[::-1]
+            line = cut_start([(jx, jy)] + line[1:], d)
+            if outward:
+                e.set("from", new_id)
+            else:
+                e.set("to", new_id)
+                rejoined.add(e.get("id"))
+                line = line[::-1]
+            e.set("shape", " ".join("%.2f,%.2f" % q for q in line))
+            for ln in e:
+                if ln.tag == "lane":
+                    ln.attrib.pop("shape", None)
+    nod_t.getroot().remove(nodes_el[nid])
+    del nodes_el[nid]
 
 
 def _square_on(nod_t, edg_t, nid, opts, rejoined, removed_e, probs):
