@@ -104,21 +104,70 @@ class Project:
     def has_net(self):
         return os.path.exists(self.base_net)
 
-    def rebuild_base(self):
-        os.makedirs(self.path("net"), exist_ok=True)
-        w = network.apply_edits(self.source_net, self.cfg.get("base_edits", []), self.base_net,
-                                lefthand=self.cfg.get("lefthand", True), log=self.path("net", "netconvert.log"))
+    def _edit_hashes(self, edits):
+        import hashlib
+        return [hashlib.sha1(json.dumps(e, sort_keys=True).encode()).hexdigest()[:16] for e in edits]
+
+    def _snap(self, k):
+        return self.path("net", "hist", "%d.net.xml.gz" % k)
+
+    def rebuild_base(self, full=False):
+        """Bring base.net.xml in line with base_edits. When the list only grew, just the new edits are applied
+        to the current network; when it only shrank and a saved copy exists, that copy comes back. Otherwise
+        every edit is replayed from the source network."""
+        import gzip
+        import shutil
+        os.makedirs(self.path("net", "hist"), exist_ok=True)
+        edits = self.cfg.get("base_edits", [])
+        cur = self._edit_hashes(edits)
+        st_ = os.stat(self.source_net)
+        src_sig = "%d:%d" % (st_.st_size, int(st_.st_mtime))
+        done = self.cfg.get("base_built") or [] if self.cfg.get("base_src") == src_sig else None
+        if done is None:      # a new source network: everything is built again from it
+            full, done = True, []
+        log = self.path("net", "netconvert.log")
+        lh = self.cfg.get("lefthand", True)
+        w = []
+        if not full and os.path.exists(self.base_net) and cur[:len(done)] == done and len(cur) > len(done):
+            k = len(done)
+            for f in os.listdir(self.path("net", "hist")):        # copies past this point belong to undone edits
+                if f.split(".")[0].isdigit() and int(f.split(".")[0]) >= k:
+                    os.remove(self.path("net", "hist", f))
+            with open(self.base_net, "rb") as src, gzip.open(self._snap(k), "wb", compresslevel=3) as dst:
+                shutil.copyfileobj(src, dst)
+            tmp = self.path("net", "base.new.net.xml")
+            w = network.apply_edits(self.base_net, edits[k:], tmp, lefthand=lh, log=log)
+            os.replace(tmp, self.base_net)
+            keep = sorted(int(f.split(".")[0]) for f in os.listdir(self.path("net", "hist")) if f.split(".")[0].isdigit())
+            for old in keep[:-25]:
+                os.remove(self._snap(old))
+        elif not full and cur == done and os.path.exists(self.base_net):
+            pass
+        elif not full and len(cur) < len(done) and done[:len(cur)] == cur and os.path.exists(self._snap(len(cur))):
+            with gzip.open(self._snap(len(cur)), "rb") as src, open(self.base_net + ".tmp", "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.replace(self.base_net + ".tmp", self.base_net)
+            os.remove(self._snap(len(cur)))
+        else:
+            for f in os.listdir(self.path("net", "hist")):
+                os.remove(self.path("net", "hist", f))
+            w = network.apply_edits(self.source_net, edits, self.base_net, lefthand=lh, log=log)
+        self.cfg["base_built"] = cur
+        self.cfg["base_src"] = src_sig
+        self.save()
         self._net = None
         # node ids can change (joined or split junctions): find each counted junction's nodes again
         from . import mapping
-        net = self.net()
         changed = []
-        for name, jd in (self.cfg.get("junctions") or {}).items():
-            if "lat" in jd:
-                nodes = mapping.cluster_nodes(net, jd["lat"], jd["lon"], jd.get("radius", 30))
-                if nodes != jd.get("nodes"):
-                    changed.append(name)
-                jd["nodes"] = nodes
+        juncs = self.cfg.get("junctions") or {}
+        if juncs:
+            net = self.net()
+            for name, jd in juncs.items():
+                if "lat" in jd:
+                    nodes = mapping.cluster_nodes(net, jd["lat"], jd["lon"], jd.get("radius", 30))
+                    if nodes != jd.get("nodes"):
+                        changed.append(name)
+                    jd["nodes"] = nodes
         if changed:
             self.save()
             w = ["Note: junction nodes changed at %s; check the movement mapping (step 3)." % ", ".join(changed)] + list(w)
@@ -212,6 +261,8 @@ class Project:
             for root, dirs, files in os.walk(self.dir):
                 rel = os.path.relpath(root, self.dir)
                 if not include_runs and rel.split(os.sep)[0] in ("runs", "scen", "recordings"):
+                    continue
+                if rel == os.path.join("net", "hist"):      # undo copies of the network: rebuilt on demand
                     continue
                 for f in files:
                     if f.endswith(".tmp"):

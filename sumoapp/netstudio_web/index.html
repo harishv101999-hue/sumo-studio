@@ -202,8 +202,9 @@ footer .grow{flex:1;overflow:hidden;text-overflow:ellipsis}
     <button class="btn" id="btnFit" title="Fit network (F)">Fit</button>
     <button class="btn" id="btnUndo" title="Undo last edit (Ctrl+Z)" disabled>Undo</button>
     <button class="btn" id="btnMergeAll" title="Merge every group of junction nodes that sit close together">Merge all…</button>
+    <label class="tog" for="oNet" title="Show, fade or hide the links and junctions, to check them against the map">Links</label><select id="oNet"><option value="full" selected>Show</option><option value="faded">Faded</option><option value="off">Hide</option></select>
     <label class="tog" for="oMap" title="Map under the network">Background map</label><select id="oMap"><option value="sat" selected>Satellite</option><option value="street">Street map</option><option value="off">Off</option></select>
-    <label class="tog" title="Rebuild the network with netconvert a moment after each change"><input type="checkbox" id="oLive" checked> Live rebuild</label>
+    <label class="tog" title="Rebuild the network with netconvert a moment after each change"><input type="checkbox" id="oLive"> Live rebuild</label>
     <label class="tog" for="oBend" title="How many squares a link shows in Reshape edge">Bend squares</label><select id="oBend"><option value="fewer">Fewer</option><option value="normal" selected>Normal</option><option value="more">More</option><option value="all">Every point</option></select>
     <button class="btn primary" id="btnApply" title="Rebuild the network with your edits" disabled>Apply</button>
   </div>
@@ -261,14 +262,14 @@ function toast(msg, ms=2600){ const t=$('#toast'); t.textContent=msg; t.classLis
 const S = {
   net:null, netName:'', routes:null, routesName:'',
   view:{cx:0, cy:0, s:1}, sel:null, hover:null, mode:'select',
-  opts:{edgeIds:true, juncMode:'zoom', jText:'name', streetNames:true, conns:false, internal:false, live:true, sat:true, mapKind:'sat', bend:'normal'}, group:new Set(), pins:new Map(), liveSet:null, liveCache:new Map(),
+  opts:{edgeIds:true, juncMode:'zoom', jText:'name', streetNames:true, conns:false, internal:false, live:false, sat:true, mapKind:'sat', bend:'normal', netLayer:'full'}, groupE:new Set(), box:null, group:new Set(), pins:new Map(), liveSet:null, liveCache:new Map(),
   colorBy:'none', edits:newEdits(), hist:[], derived:null,
   tls:null, routeHL:null, measure:[], connA:null, hlConn:null, hlLink:-1,
   adds:null, addShow:{stops:true,parking:true,pois:true,polys:true,signs:true}, addVer:0, addTag:null, addFilter:'',
   lt:{splitBoth:true, lanes:1, speed:50, priority:'', twoWay:true}, linkStart:null, rubber:null,
   checks:null, tab:'inspect', addPrefill:null, routeFilter:'', confirmDel:null, demo:false
 };
-function newEdits(){ return {nodes:new Map(), names:new Map(), edges:new Map(), edgeDel:new Set(), conAdd:[], conDel:[], tls:new Map(), addMods:new Map(), addDel:new Set(), addNew:[], splits:new Map(), newNodes:new Map(), newEdges:new Map(), routeFix:new Map()}; }
+function newEdits(){ return {nodes:new Map(), names:new Map(), edges:new Map(), edgeDel:new Set(), conAdd:[], conDel:[], tls:new Map(), addMods:new Map(), addDel:new Set(), addNew:[], splits:new Map(), newNodes:new Map(), newEdges:new Map(), routeFix:new Map(), actions:[]}; }
 const conKey = (f,fl,t,tl) => f+'|'+fl+'|'+t+'|'+tl;
 
 /* ============================== XML reading ============================== */
@@ -485,9 +486,9 @@ function edgeGeom(e){
 }
 function pushHist(){ S.hist.push(serializeEdits()); if(S.hist.length>200) S.hist.shift(); updateButtons(); }
 function undo(){ if(!S.hist.length){ serverUndo(); return; } S.edits=deserializeEdits(JSON.parse(S.hist.pop())); editsChanged(); updateButtons(); toast('Undid last edit'); }
-function serializeEdits(){ const E=S.edits; return JSON.stringify({net:S.netName, nodes:[...E.nodes], names:[...E.names], edges:[...E.edges], edgeDel:[...E.edgeDel], conAdd:E.conAdd, conDel:E.conDel, tls:[...E.tls], addMods:[...E.addMods], addDel:[...E.addDel], addNew:E.addNew, splits:[...E.splits], newNodes:[...E.newNodes], newEdges:[...E.newEdges], routeFix:[...E.routeFix]}); }
-function deserializeEdits(o){ const E=newEdits(); for(const [k,v] of o.nodes||[]) E.nodes.set(k,v); for(const [k,v] of o.names||[]) E.names.set(k,v); for(const [k,v] of o.edges||[]) E.edges.set(k,v); for(const k of o.edgeDel||[]) E.edgeDel.add(k); E.conAdd=o.conAdd||[]; E.conDel=o.conDel||[]; for(const [k,v] of o.tls||[]) E.tls.set(k,v); for(const [k,v] of o.addMods||[]) E.addMods.set(k,v); for(const k of o.addDel||[]) E.addDel.add(k); E.addNew=o.addNew||[]; for(const [k,v] of o.splits||[]) E.splits.set(k,v); for(const [k,v] of o.newNodes||[]) E.newNodes.set(k,v); for(const [k,v] of o.newEdges||[]) E.newEdges.set(k,v); for(const [k,v] of o.routeFix||[]) E.routeFix.set(k,v); return E; }
-function countEdits(E){ let n=E.nodes.size+E.names.size+E.edges.size+E.edgeDel.size+E.conAdd.length+E.conDel.length+E.tls.size+E.addMods.size+E.addDel.size+E.addNew.length+E.newNodes.size+E.newEdges.size+E.routeFix.size; for(const a of E.splits.values()) n+=a.length; return n; }
+function serializeEdits(){ const E=S.edits; return JSON.stringify({net:S.netName, nodes:[...E.nodes], names:[...E.names], edges:[...E.edges], edgeDel:[...E.edgeDel], conAdd:E.conAdd, conDel:E.conDel, tls:[...E.tls], addMods:[...E.addMods], addDel:[...E.addDel], addNew:E.addNew, splits:[...E.splits], newNodes:[...E.newNodes], newEdges:[...E.newEdges], routeFix:[...E.routeFix], actions:E.actions||[]}); }
+function deserializeEdits(o){ const E=newEdits(); for(const [k,v] of o.nodes||[]) E.nodes.set(k,v); for(const [k,v] of o.names||[]) E.names.set(k,v); for(const [k,v] of o.edges||[]) E.edges.set(k,v); for(const k of o.edgeDel||[]) E.edgeDel.add(k); E.conAdd=o.conAdd||[]; E.conDel=o.conDel||[]; for(const [k,v] of o.tls||[]) E.tls.set(k,v); for(const [k,v] of o.addMods||[]) E.addMods.set(k,v); for(const k of o.addDel||[]) E.addDel.add(k); E.addNew=o.addNew||[]; for(const [k,v] of o.splits||[]) E.splits.set(k,v); for(const [k,v] of o.newNodes||[]) E.newNodes.set(k,v); for(const [k,v] of o.newEdges||[]) E.newEdges.set(k,v); for(const [k,v] of o.routeFix||[]) E.routeFix.set(k,v); E.actions=o.actions||[]; return E; }
+function countEdits(E){ let n=E.nodes.size+E.names.size+E.edges.size+E.edgeDel.size+E.conAdd.length+E.conDel.length+E.tls.size+E.addMods.size+E.addDel.size+E.addNew.length+E.newNodes.size+E.newEdges.size+E.routeFix.size+(E.actions?E.actions.length:0); for(const a of E.splits.values()) n+=a.length; return n; }
 function editCount(){ return countEdits(S.edits); }
 let checkT;
 function editsChanged(){
@@ -644,6 +645,8 @@ function render(){
   ctx.fillStyle=C['map-bg']; ctx.fillRect(0,0,W,H);
   const net=S.net; if(!net) return;
   S.liveSet=liveTouched(); drawTiles();
+  if(S.opts.netLayer==='off'){ drawGroup(); drawPending(); drawBox(); drawScale(); return; }
+  ctx.globalAlpha=S.opts.netLayer==='faded'?0.3:1;
   const s=S.view.s, vx0=wx(0), vx1=wx(W), vy0=wy(H), vy1=wy(0);
   const vis=bb=>!(bb[2]<vx0||bb[0]>vx1||bb[3]<vy0||bb[1]>vy1);
   const detail=s>0.55, E=S.edits;
@@ -677,6 +680,7 @@ function render(){
   // route highlight
   if(S.allRoutes&&S.routes){ drawAllRoutes(); }
   if(S.routeHL){ drawRoute(S.routeHL); }
+  ctx.globalAlpha=1;
   // hover
   if(S.hover && S.mode!=='move'){ highlightItem(S.hover, C.ink, 0.22); }
   // selection
@@ -698,7 +702,7 @@ function render(){
     if(tlActive){ for(const c of net.tlsConns.get(S.tls.tl)){ if(c.j===jSel.id||S.derived.delSet.has(c.key)) continue; drawConn(c, SIG[st[c.linkIndex]]||C.muted, 2.2, false); } }
   }
   // edits preview: moved nodes and reshaped edges
-  drawEditPreview(); drawLinks(); drawGroup(); drawHandles();
+  drawEditPreview(); drawLinks(); drawGroup(); drawPending(); drawHandles(); drawBox();
   // connect mode first pick
   if(S.connA){ highlightItem({kind:'edge',edge:S.connA.edge,lane:S.connA},C.ok,0.8); }
   // labels
@@ -1433,6 +1437,7 @@ cv.addEventListener('pointerdown',e=>{
   cv.setPointerCapture(e.pointerId);
   drag={x0:px,y0:py,px,py,moved:false,type:'pan',cx:S.view.cx,cy:S.view.cy,btn:e.button};
   if(e.button===0){
+    if(e.shiftKey && !pick(px,py,{noAdd:true})) drag.type='box';
     if(S.mode==='select' && S.sel && S.sel.kind==='add' && !isDelA(S.sel.it) && S.sel.it.kind!=='sign'){ const hit=pickAdd(px,py,true); if(hit&&hit.it===S.sel.it){ const g=geomOf(hit.it); drag.type='add'; drag.it=hit.it; drag.w0=[wx(px),wy(py)]; drag.g0={lane:g&&g.lane, poly:g&&g.poly?g.poly.map(p=>p.slice()):null}; drag.len=g&&g.pts?(g.b-g.a):0; pushHist(); } }
     if(S.mode==='move'){ const nn=pickNew(px,py); if(nn&&nn.kind==='newNode'){ drag.type='newnode'; drag.id=nn.id; S.sel=nn; pushHist(); } }
     if(S.mode==='move'){ const h=pick(px,py,{noAdd:true}); if(h&&h.kind==='junction'){ drag.type='node'; drag.j=h.j; select(h); pushHist(); } else if(h&&h.kind==='edge'&&drag.type==='pan'){ armLinkDrag(drag,h.edge,px,py); } }
@@ -1446,6 +1451,7 @@ cv.addEventListener('pointermove',e=>{
   $('#stXY').textContent=`x ${f2(x)}  y ${f2(y)}`; const ll=netToLL(x,y); $('#stLL').textContent=ll?`${ll[0].toFixed(6)}, ${ll[1].toFixed(6)}`:'';
   if(drag){
     if(Math.hypot(px-drag.x0,py-drag.y0)>3) drag.moved=true;
+    if(drag.type==='box'){ if(drag.moved){ S.box=[drag.x0,drag.y0,px,py]; draw(); } return; }
     if(drag.type==='pan'&&drag.moved){ S.view.cx=drag.cx-(px-drag.x0)/S.view.s; S.view.cy=drag.cy+(py-drag.y0)/S.view.s; draw(); }
     else if(drag.type==='node'&&drag.moved){ S.edits.nodes.set(drag.j.id,{x:+x.toFixed(2),y:+y.toFixed(2)}); draw(); }
     else if(drag.type==='newnode'&&drag.moved){ moveNewNode(drag.id,x,y); draw(); }
@@ -1460,6 +1466,7 @@ cv.addEventListener('pointermove',e=>{
 });
 cv.addEventListener('pointerup',e=>{
   if(!drag) return; const d=drag; drag=null; const r=cv.getBoundingClientRect(); const px=e.clientX-r.left,py=e.clientY-r.top;
+  if(d.type==='box'){ S.box=null; if(d.moved) boxSelect(d.x0,d.y0,px,py); else draw(); return; }
   if(d.type==='node'){ if(d.moved){ editsChanged(); toast(S.opts.live?`Junction ${d.j.id} moved. Rebuilding…`:`Junction ${d.j.id} moved. Press Apply to rebuild.`); } else S.hist.pop(); return; }
   if(d.type==='newvertex'){ d.type='pan'; }
   if(d.type==='vertex'){ if(d.moved) editsChanged(); else S.hist.pop(); return; }
@@ -1473,7 +1480,8 @@ cv.addEventListener('pointerup',e=>{
   if(S.mode==='addEl'){ addElementAt(px,py); return; }
   if(S.mode==='split'){ splitClick(px,py); return; }
   if(S.mode==='addEdge'){ handleLinkClick(px,py); return; }
-  if(S.mode==='merge' || (e.shiftKey && h && h.kind==='junction')){ if(h&&h.kind==='junction') toggleGroup(h.j.id); else if(S.mode==='merge') toast('Click junctions to add them to the group.'); return; }
+  if(e.shiftKey && h && (h.kind==='junction'||h.kind==='edge')){ toggleSel(h); return; }
+  if(S.mode==='merge'){ if(h&&h.kind==='junction') toggleGroup(h.j.id); else toast('Click junctions to add them to the group.'); return; }
   select(h);
 });
 cv.addEventListener('dblclick',e=>{
@@ -1711,6 +1719,7 @@ function editsHTML(){
   for(const [k,m] of E.addMods){ if(E.addNew.some(n=>n.key===k)) continue; const [l,id]=AL(k); rows.push(['Edit '+l.toLowerCase(),id,Object.keys(m).join(', '),'addMod',k]); }
   for(const k of E.addDel){ const [l,id]=AL(k); rows.push(['Delete '+l.toLowerCase(),id,'','addDel',k]); }
   for(const [id,p] of E.tls) rows.push(['Signal plan',id,`${p.phases.length} phases, cycle ${p.phases.reduce((a,x)=>a+(+x.duration||0),0)} s`,'tls',id]);
+  for(const [i,a] of (E.actions||[]).entries()) rows.push(actionRow(a,i));
   h+=`<table>${rows.map(r=>`<tr><td><span class="chip grey">${esc(r[0])}</span></td><td class="mono"><button class="lk" data-a="goEdit" data-k="${r[3]}" data-v="${esc(r[4])}">${esc(r[1])}</button><div class="muted" style="font-size:11px">${esc(r[2])}</div></td><td style="text-align:right"><button class="x" data-a="rmEdit" data-k="${r[3]}" data-v="${esc(r[4])}" title="Remove this edit">×</button></td></tr>`).join('')}</table>
   <div class="row" style="margin:10px 0"><button class="btn primary" data-a="ns" data-op="apply">Apply to the network</button><button class="btn" data-a="zip">Download patch .zip</button><button class="btn danger" data-a="clearEdits">${S.confirmDel==='__all'?'Click again to clear all':'Clear all'}</button></div>`;
   const files=buildPatch();
@@ -1834,7 +1843,7 @@ function rmEdit(k,v){ pushHist(); const E=S.edits;
   else if(k==='conAdd') E.conAdd=E.conAdd.filter(c=>c.key!==v); else if(k==='conDel') E.conDel=E.conDel.filter(c=>c.key!==v); else if(k==='tls') E.tls.delete(v);
   else if(k==='addMod') E.addMods.delete(v); else if(k==='addDel') E.addDel.delete(v); else if(k==='addNew'){ E.addNew=E.addNew.filter(n=>n.key!==v); E.addMods.delete(v); }
   else if(k==='split'){ const [eid,node]=v.split('|'); const a=(E.splits.get(eid)||[]).filter(s=>s.node!==node); if(a.length) E.splits.set(eid,a); else E.splits.delete(eid); cleanupOrphans(); }
-  else if(k==='newNode') removeNodeEverywhere(v); else if(k==='newEdge') removeNewEdge(v); else if(k==='route') E.routeFix.delete(v);
+  else if(k==='newNode') removeNodeEverywhere(v); else if(k==='newEdge') removeNewEdge(v); else if(k==='route') E.routeFix.delete(v); else if(k==='action') E.actions.splice(+v,1);
   editsChanged(); }
 function showRoute(idx){
   const it=S.routes.items[idx]; let edges=it.edges, note=null;
@@ -2149,24 +2158,80 @@ function drawHandles(){
     ctx.fillStyle=end?C.accent:C.panel; ctx.strokeStyle=end?C.panel:C.accent; ctx.fillRect(x-h,y-h,2*h,2*h); ctx.strokeRect(x-h,y-h,2*h,2*h); }
   if(S.flash&&S.flash.length){ ctx.strokeStyle=C.ok; ctx.lineWidth=2.5; for(const id of S.flash){ const j=S.net.junctions.get(id); if(!j) continue; const p=nodePos(j); ctx.beginPath(); ctx.arc(sx(p.x),sy(p.y),11,0,7); ctx.stroke(); } }
   ctx.restore(); }
-function afterBreak(jid){
-  const ends=[...S.net.junctions.keys()].filter(k=>k.startsWith(jid+'_end')); if(!ends.length) return;
+function afterBreak(jids){
+  if(!Array.isArray(jids)) jids=[jids]; const ends=[...S.net.junctions.keys()].filter(k=>jids.some(jid=>k.startsWith(jid+'_end'))); if(!ends.length) return; const jid=jids.join(', ');
   S.flash=ends; S.sel=null; setMode('move');
   let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity; for(const id of ends){ const j=S.net.junctions.get(id); x0=Math.min(x0,j.x); y0=Math.min(y0,j.y); x1=Math.max(x1,j.x); y1=Math.max(y1,j.y); }
   zoomTo(x0-25,y0-25,x1+25,y1+25,40); renderPanel(); draw();
-  toast(`${jid} is now ${ends.length} separate link ends (ringed in green). Drag an orange square to move a link end; its link follows.`,8000); }
+  toast(`${jid} ${jids.length>1?'are':'is'} now ${ends.length} separate link ends (ringed in green). Drag an orange square to move a link end; its link follows.`,8000); }
+
+// ---- edits that wait for Apply: actions that need the whole network, drawn as a preview
+function addAction(a){ pushHist(); S.edits.actions.push(a); editsChanged(); renderPanel(); draw(); }
+function junctionRadius(j){ let r=0; for(const e of j.inc.concat(j.out)) for(const l of e.lanes){ if(!l.shape||l.shape.length<2) continue; const x=e.to===j.id?l.shape[l.shape.length-2]:l.shape[0], y=e.to===j.id?l.shape[l.shape.length-1]:l.shape[1]; r=Math.max(r,Math.hypot(x-j.x,y-j.y)); } return r; }
+function breakEnds(jid){ const j=S.net.junctions.get(jid); if(!j) return []; const gap=Math.max(10,junctionRadius(j)+6), arms=new Map();
+  for(const e of j.inc.concat(j.out)){ if(e.from===e.to) continue; const o=e.from===jid?e.to:e.from; if(!arms.has(o)) arms.set(o,e); }
+  const out=[]; for(const e of arms.values()){ let g=edgeGeom(e); if(e.to===jid) g=g.slice().reverse(); g=[[j.x,j.y]].concat(g.slice(1)); const L=polyLen(g); out.push(pointAlong(g,Math.min(gap,0.45*L))); } return out; }
+function clustersAll(dist){ const seen=new Set(), out=[];
+  for(const j of S.net.junctions.values()){ if(j.type==='internal'||seen.has(j.id)) continue; const mem=new Set([j.id]), todo=[j];
+    while(todo.length){ const n=todo.pop(); for(const e of n.inc.concat(n.out)){ if(e.length>dist) continue; for(const oid of [e.from,e.to]){ if(mem.has(oid)||seen.has(oid)) continue; const o=S.net.junctions.get(oid); if(o&&Math.hypot(o.x-j.x,o.y-j.y)<=dist*1.5){ mem.add(oid); todo.push(o); } } } }
+    if(mem.size>=2){ for(const id of mem) seen.add(id); out.push([...mem]); } }
+  return out; }
+function drawPending(){ const A=S.edits&&S.edits.actions; if(!A||!A.length||!S.net) return; ctx.save();
+  const ring=(x,y,r,col,dash)=>{ ctx.strokeStyle=col; ctx.setLineDash(dash||[]); ctx.beginPath(); ctx.arc(sx(x),sy(y),r,0,7); ctx.stroke(); ctx.setLineDash([]); };
+  for(const a of A){
+    if(a.kind==='break_junction'){ const j=S.net.junctions.get(a.node); if(!j) continue; ctx.lineWidth=2; ring(j.x,j.y,Math.max(10,junctionRadius(j)*S.view.s),C.bad,[5,4]);
+      for(const p of breakEnds(a.node)){ const x=sx(p[0]),y=sy(p[1]); ctx.strokeStyle=C.ok; ctx.lineWidth=2; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(sx(j.x),sy(j.y)); ctx.lineTo(x,y); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle=C.ok; ctx.fillRect(x-5,y-5,10,10); } }
+    else if(a.kind==='join_nodes'||a.kind==='clean_junction'){ const js=a.nodes.map(id=>S.net.junctions.get(id)).filter(Boolean); if(!js.length) continue; const cx=js.reduce((t,j)=>t+j.x,0)/js.length, cy=js.reduce((t,j)=>t+j.y,0)/js.length;
+      ctx.strokeStyle=C.accent; ctx.lineWidth=2; ctx.setLineDash([4,3]); for(const j of js){ ctx.beginPath(); ctx.moveTo(sx(j.x),sy(j.y)); ctx.lineTo(sx(cx),sy(cy)); ctx.stroke(); } ctx.setLineDash([]);
+      ctx.fillStyle=C.accent; ctx.beginPath(); ctx.arc(sx(cx),sy(cy),7,0,7); ctx.fill(); }
+    else if(a.kind==='join_all'){ if(!a._cl||a._cl.d!==a.dist) a._cl={d:a.dist,c:clustersAll(a.dist)}; ctx.lineWidth=2;
+      for(const g of a._cl.c){ const js=g.map(id=>S.net.junctions.get(id)).filter(Boolean); const cx=js.reduce((t,j)=>t+j.x,0)/js.length, cy=js.reduce((t,j)=>t+j.y,0)/js.length; const rr=Math.max(...js.map(j=>Math.hypot(j.x-cx,j.y-cy)))+8; ring(cx,cy,Math.max(9,rr*S.view.s),C.accent,[4,3]); } } }
+  ctx.restore(); }
+function actionRow(a,i){
+  if(a.kind==='break_junction') return ['Break junction',a.node,'into separate link ends','action',String(i)];
+  if(a.kind==='join_nodes') return ['Merge junctions',a.nodes.join(' + '),'into one junction','action',String(i)];
+  if(a.kind==='clean_junction') return ['Merge and tidy',a.nodes.join(' + '),'one junction, arms square-on','action',String(i)];
+  if(a.kind==='join_all') return ['Merge all',`roads under ${a.dist} m`,`${a.preview||''} groups${a.tidy?', tidied':''}`,'action',String(i)];
+  return ['Change',a.kind,'','action',String(i)]; }
+function savePending(){ if(!ST.netToken) return; try{ const n=countEdits(S.edits); if(n) localStorage.setItem('sns:pending:'+ST.netToken,serializeEdits()); else localStorage.removeItem('sns:pending:'+ST.netToken); }catch(_){} }
+function restorePending(){ try{ const t=localStorage.getItem('sns:pending:'+ST.netToken); if(!t) return; const E=deserializeEdits(JSON.parse(t)); const n=countEdits(E); if(!n) return;
+  S.edits=E; editsChanged(); toast(`${n} change(s) you had not applied yet are back. Press Apply, or Undo / Clear all in Edits.`,6000); }catch(_){} }
+
+// ---- several links and junctions selected together (Shift+click, or Shift+drag a box)
+function toggleSel(h){ if(h.kind==='junction'){ const id=h.j.id; if(S.group.has(id)) S.group.delete(id); else S.group.add(id); }
+  else { const id=h.edge.id; if(S.groupE.has(id)) S.groupE.delete(id); else S.groupE.add(id); }
+  setHint(); if(S.tab!=='inspect') setTab('inspect'); else renderPanel(); draw(); }
+function boxSelect(x0,y0,x1,y1){ const a=Math.min(x0,x1),b=Math.max(x0,x1),c=Math.min(y0,y1),d=Math.max(y0,y1); const inB=(x,y)=>{ const X=sx(x),Y=sy(y); return X>=a&&X<=b&&Y>=c&&Y<=d; }; let nj=0, ne=0;
+  for(const j of S.net.junctions.values()){ if(j.type==='internal') continue; if(inB(j.x,j.y)){ S.group.add(j.id); nj++; } }
+  for(const e of S.net.normal){ if(S.edits.edgeDel.has(e.id)) continue; const g=edgeGeom(e); const m=pointAlong(g,polyLen(g)/2); if(inB(m[0],m[1])){ S.groupE.add(e.id); ne++; } }
+  setHint(); if(S.tab!=='inspect') setTab('inspect'); else renderPanel(); draw(); toast(`Selected ${ne} link(s) and ${nj} junction(s). Shift+click to add or take out one.`,4000); }
+function drawBox(){ if(!S.box) return; const [x0,y0,x1,y1]=S.box; ctx.save(); ctx.strokeStyle=C.accent; ctx.lineWidth=1.5; ctx.setLineDash([5,4]); ctx.fillStyle=C.accent; ctx.globalAlpha=0.08; ctx.fillRect(Math.min(x0,x1),Math.min(y0,y1),Math.abs(x1-x0),Math.abs(y1-y0)); ctx.globalAlpha=1; ctx.strokeRect(Math.min(x0,x1),Math.min(y0,y1),Math.abs(x1-x0),Math.abs(y1-y0)); ctx.restore(); }
+function groupDelete(both){ const ids=[...S.groupE]; if(!ids.length) return; pushHist(); let n=0; const E=S.edits;
+  for(const id of ids){ const e=S.net.edges.get(id); if(!e) continue; for(const x of [e].concat(both&&e.rev?[e.rev]:[])){ if(!E.edgeDel.has(x.id)){ E.edgeDel.add(x.id); if(E.splits.has(x.id)) E.splits.delete(x.id); n++; } } }
+  cleanupOrphans(); S.groupE.clear(); editsChanged(); toast(`${n} link(s) will be deleted when you press Apply. Undo brings them all back.`,4000); }
+function groupSplit(){ const ids=[...S.groupE]; if(!ids.length) return; pushHist(); const done=new Set(); let n=0, short=0;
+  for(const id of ids){ const e=S.net.edges.get(id); if(!e||done.has(id)) continue; const g=edgeGeom(e), L=polyLen(g); const node=freshId('J_new');
+    if(!breakAt(e,L/2,node)){ short++; continue; } done.add(id); n++;
+    if(e.rev&&!S.edits.edgeDel.has(e.rev.id)){ const pt=pointAlong(g,L/2), q=projAlong(edgeGeom(e.rev),pt[0],pt[1]); if(breakAt(e.rev,q.pos,node)) done.add(e.rev.id); } }
+  if(!n){ S.hist.pop(); toast('These links are too short to split.',4000); return; }
+  S.groupE.clear(); editsChanged(); toast(`${n} link(s) will be split in the middle when you press Apply${short?`; ${short} were too short`:''}.`,4000); }
 
 // ---- merge group
 function toggleGroup(id){ if(S.group.has(id)) S.group.delete(id); else S.group.add(id); setHint(); renderPanel(); draw();
   if(S.mode!=='merge') toast(`${S.group.size} junction(s) in the merge group. See the panel on the right.`); }
-function drawGroup(){ if(!S.group.size||!S.net) return; ctx.save(); ctx.strokeStyle=C.accent; ctx.fillStyle=C.accent; ctx.lineWidth=2.5; ctx.setLineDash([5,3]);
+function drawGroup(){ if(S.groupE.size&&S.net){ ctx.save(); ctx.strokeStyle=C.accent; ctx.globalAlpha=0.6; ctx.lineCap='round'; ctx.lineWidth=Math.max(5,3.2*S.view.s+3); for(const id of S.groupE){ const e=S.net.edges.get(id); if(!e) continue; const g=edgeGeom(e); ctx.beginPath(); g.forEach((p,i)=>i?ctx.lineTo(sx(p[0]),sy(p[1])):ctx.moveTo(sx(p[0]),sy(p[1]))); ctx.stroke(); } ctx.restore(); }
+  if(!S.group.size||!S.net) return; ctx.save(); ctx.strokeStyle=C.accent; ctx.fillStyle=C.accent; ctx.lineWidth=2.5; ctx.setLineDash([5,3]);
   const r=Math.max(9,7*S.view.s); let k=0;
   for(const id of S.group){ const j=S.net.junctions.get(id); if(!j) continue; const p=nodePos(j); const x=sx(p.x),y=sy(p.y); ctx.beginPath(); ctx.arc(x,y,r,0,7); ctx.stroke(); k++; labelAt(String(k),x+r+6,y-r,C.accent,'left',12); }
   ctx.restore(); }
-function groupHTML(){ if(!S.group.size) return ''; const ids=[...S.group];
-  return `<div class="toolbox"><h4>Merge group <span>${ids.length}</span></h4><p class="note" style="margin:0 0 4px">${ids.map(id=>jl(id)).join(', ')}</p>
-  ${ids.length<2?'<p class="note">Pick at least one more junction (Merge tool, or Shift+click).</p>':`<div class="row"><button class="btn primary" data-a="ns" data-op="mergeGroup">Merge into one junction</button><button class="btn" data-a="ns" data-op="cleanGroup">Merge and tidy (square-on arms)</button></div>`}
-  <div class="row"><button class="btn small" data-a="ns" data-op="clearGroup">Clear the group</button></div></div>`; }
+function groupHTML(){ if(!S.group.size&&!S.groupE.size) return ''; const ids=[...S.group], es=[...S.groupE];
+  let h=`<div class="toolbox"><h4>Selected <span>${es.length} link${es.length===1?'':'s'}, ${ids.length} junction${ids.length===1?'':'s'}</span></h4>`;
+  if(es.length) h+=`<p class="note" style="margin:0 0 4px">Links: ${es.slice(0,12).map(id=>el_(id)).join(', ')}${es.length>12?` and ${es.length-12} more`:''}</p>
+  <div class="row"><button class="btn danger" data-a="ns" data-op="selDelete">Delete ${es.length} link${es.length===1?'':'s'}</button><label class="tog"><input type="checkbox" id="nsBoth" checked> both directions</label></div>
+  <div class="row"><button class="btn" data-a="ns" data-op="selSplit">Split each in the middle</button></div>`;
+  if(ids.length) h+=`<p class="note" style="margin:6px 0 4px">Junctions: ${ids.slice(0,12).map(id=>jl(id)).join(', ')}${ids.length>12?` and ${ids.length-12} more`:''}</p>
+  <div class="row"><button class="btn" data-a="ns" data-op="selBreak">Break into link ends</button>${ids.length>=2?`<button class="btn primary" data-a="ns" data-op="mergeGroup">Merge into one junction</button><button class="btn" data-a="ns" data-op="cleanGroup">Merge and tidy</button>`:''}</div>`;
+  return h+`<p class="note" style="margin:4px 0">Shift+click adds or takes out one item; Shift+drag on empty map selects a box. Nothing changes until you press Apply.</p><div class="row"><button class="btn small" data-a="ns" data-op="clearSel">Clear the selection</button></div></div>`; }
 
 // ---- tools in the panel
 function networkToolsHTML(){
@@ -2211,11 +2276,15 @@ function nsAction(t){
   if(op==='apply') sendEdits([]);
   else if(op==='breakNear'){ ST.brk=+$('#nsBrk').value; breakNear(v,ST.brk); }
   else if(op==='breakEdge'){ ST.brkE=+$('#nsBrkE').value; breakEdge(v,t.dataset.end,ST.brkE); }
-  else if(op==='breakJ'){ ST.afterBreak=v; sendEdits([{kind:'break_junction',node:v}],`Breaking ${v} into link ends…`); }
+  else if(op==='breakJ'){ addAction({kind:'break_junction',node:v}); toast(`${v} will be broken into link ends when you press Apply. The green squares show where the ends go.`,5000); }
   else if(op==='grp') toggleGroup(v);
   else if(op==='clearGroup'){ S.group.clear(); setHint(); renderPanel(); draw(); }
-  else if(op==='mergeGroup'||op==='cleanGroup'){ const ids=[...S.group]; if(ids.length<2) return; sendEdits([{kind:op==='mergeGroup'?'join_nodes':'clean_junction',nodes:ids}],`Merging ${ids.length} junctions…`); S.group.clear(); }
-  else if(op==='mergeAll'){ ST.mergeDist=Math.max(3,+$('#nsDist').value||15); ST.mergeTidy=$('#nsTidy').checked; sendEdits([{kind:'join_all',dist:ST.mergeDist,tidy:ST.mergeTidy}],'Merging split junctions across the network…'); }
+  else if(op==='mergeGroup'||op==='cleanGroup'){ const ids=[...S.group]; if(ids.length<2) return; addAction({kind:op==='mergeGroup'?'join_nodes':'clean_junction',nodes:ids}); S.group.clear(); toast(`${ids.length} junctions will be merged when you press Apply.`,4000); }
+  else if(op==='mergeAll'){ ST.mergeDist=Math.max(3,+$('#nsDist').value||15); ST.mergeTidy=$('#nsTidy').checked; const cl=clustersAll(ST.mergeDist); if(!cl.length){ toast(`No junction nodes are joined by roads shorter than ${ST.mergeDist} m.`,5000); return; } addAction({kind:'join_all',dist:ST.mergeDist,tidy:ST.mergeTidy,preview:cl.length}); toast(`${cl.length} groups of junctions (ringed) will be merged when you press Apply.`,5000); }
+  else if(op==='selDelete'){ groupDelete($('#nsBoth')?.checked!==false); }
+  else if(op==='selSplit'){ groupSplit(); }
+  else if(op==='selBreak'){ const ids=[...S.group]; pushHist(); for(const id of ids) S.edits.actions.push({kind:'break_junction',node:id}); S.group.clear(); editsChanged(); toast(`${ids.length} junction(s) will be broken into link ends when you press Apply.`,4000); }
+  else if(op==='clearSel'){ S.group.clear(); S.groupE.clear(); setHint(); renderPanel(); draw(); }
 }
 
 // ---- link to the Streamlit app
@@ -2225,40 +2294,47 @@ function stSend(v){ v.seq=Date.now()*10+(++ST.seq%10); stPost({type:'streamlit:s
 function selInfo(){ const h=S.sel; if(!h) return null; if(h.kind==='junction') return {kind:'node',id:h.j.id}; if(h.kind==='edge') return {kind:'road',id:h.edge.id}; return null; }
 function selKey(){ const s=selInfo(); return s?s.kind+':'+s.id:''; }
 function notifySel(){ clearTimeout(ST.selT); ST.selT=setTimeout(()=>{ if(ST.pending) return; const k=selKey(); if(k===ST.lastSel) return; ST.lastSel=k; ST.selToken=k||ST.selToken; stSend({actions:[],sel:selInfo()}); },350); }
-function netEditCount(){ const E=S.edits; let n=E.nodes.size+E.names.size+E.edges.size+E.edgeDel.size+E.conAdd.length+E.conDel.length+E.tls.size+E.newNodes.size+E.newEdges.size; for(const a of E.splits.values()) n+=a.length; return n; }
+function netEditCount(){ const E=S.edits; let n=(E.actions?E.actions.length:0)+E.nodes.size+E.names.size+E.edges.size+E.edgeDel.size+E.conAdd.length+E.conDel.length+E.tls.size+E.newNodes.size+E.newEdges.size; for(const a of E.splits.values()) n+=a.length; return n; }
 function summarizeEdits(){ const E=S.edits, p=[]; const sp=[...E.splits.values()].reduce((a,x)=>a+x.length,0); const sh=[...E.edges.values()].filter(c=>c.shape).length, at=[...E.edges.values()].filter(c=>c.speed!==undefined||c.numLanes!==undefined||c.priority!==undefined||c.name!==undefined).length;
   const add=(n,one,many)=>{ if(n) p.push(n===1?one:`${n} ${many}`); };
   add(E.nodes.size,'1 junction moved','junctions moved'); add(sh,'1 link reshaped','links reshaped'); add(sp,'1 link split','link splits'); add(E.newEdges.size,'1 new link','new links');
   add(E.edgeDel.size,'1 link deleted','links deleted'); add(at,'1 link changed','links changed'); add(E.conAdd.length,'1 turn added','turns added'); add(E.conDel.length,'1 turn removed','turns removed');
-  add(E.tls.size,'1 signal plan','signal plans'); add(E.names.size,'1 junction named','junctions named'); return p.join(', ')||'edits'; }
+  add(E.tls.size,'1 signal plan','signal plans'); add(E.names.size,'1 junction named','junctions named');
+  const A=E.actions||[]; add(A.filter(a=>a.kind==='break_junction').length,'1 junction broken into link ends','junctions broken into link ends');
+  add(A.filter(a=>a.kind==='join_nodes'||a.kind==='clean_junction').length,'1 junction group merged','junction groups merged'); if(A.some(a=>a.kind==='join_all')) p.push('split junctions merged across the network');
+  return p.join(', ')||'edits'; }
 function netFiles(){ const f=buildPatch(); const o={}; for(const x of f.list){ const m=/^patch\.(nod|edg|con|tll)\.xml$/.exec(x.name); if(m) o[m[1]]=x.data; } return o; }
 function showBusy(on,txt){ $('#busy').style.display=on?'flex':'none'; if(txt) $('#busyTxt').textContent=txt; cv.style.pointerEvents=on?'none':''; }
 function sendEdits(extra,txt){
   if(ST.pending){ toast('Still rebuilding the network. Try again in a moment.'); return; }
   clearTimeout(ST.liveT); const acts=[];
-  if(netEditCount()>0){ const files=netFiles(); if(Object.keys(files).length) acts.push({kind:'patch',files,summary:summarizeEdits()}); }
+  if(netEditCount()>0){ const files=netFiles(); acts.push({kind:'batch',files,actions:(S.edits.actions||[]).map(a=>{ const o=Object.assign({},a); delete o.preview; return o; }),summary:summarizeEdits()}); }
   for(const a of extra||[]) acts.push(a);
   if(!acts.length){ toast('Nothing to apply.'); return; }
   ST.lastSel=selKey(); ST.selToken=ST.lastSel||ST.selToken; const seq=stSend({actions:acts,sel:selInfo()});
-  ST.pending={seq,t:Date.now(),patch:acts.some(a=>a.kind==='patch')}; showBusy(true,txt||'Rebuilding the network…'); updateButtons();
+  ST.pending={seq,t:Date.now(),patch:acts.some(a=>a.kind==='batch'),breaks:(S.edits.actions||[]).filter(a=>a.kind==='break_junction').map(a=>a.node)}; showBusy(true,txt||`Applying ${netEditCount()} change(s)…`); updateButtons();
 }
 function serverUndo(){ if(ST.pending) return; if(!(ST.serverEdits>0)){ toast('Nothing to undo.'); return; }
   ST.lastSel=selKey(); ST.selToken=ST.lastSel||ST.selToken; const seq=stSend({actions:[{kind:'undo'}],sel:selInfo()}); ST.pending={seq,t:Date.now(),patch:false}; showBusy(true,'Undoing the last change…'); updateButtons(); }
 function liveTick(){ if(!S.opts.live) return; if(drag||ST.pending||S.linkStart||S.connA){ ST.liveT=setTimeout(liveTick,500); return; } if(netEditCount()>0) sendEdits([]); }
-function scheduleLive(){ if(typeof ST==='undefined') return; updateButtons(); if(!S.opts.live) return; clearTimeout(ST.liveT); ST.liveT=setTimeout(liveTick,900); }
-function updateButtons(){ if(typeof ST==='undefined') return; const n=S.net?netEditCount():0; const b=$('#btnApply'); b.disabled=!n||!!ST.pending; b.textContent=n?`Apply (${n})`:'Apply';
+function scheduleLive(){ if(typeof ST==='undefined') return; updateButtons(); savePending(); if(!S.opts.live) return; clearTimeout(ST.liveT); ST.liveT=setTimeout(liveTick,900); }
+function updateButtons(){ if(typeof ST==='undefined') return; const n=S.net?netEditCount():0; const b=$('#btnApply'); b.disabled=!n||!!ST.pending; b.textContent=n?`Apply ${n} change${n>1?'s':''}`:'Apply';
   $('#btnUndo').disabled=!(S.hist.length||ST.serverEdits>0)||!!ST.pending; }
 async function onArgs(a){
   if(a.height&&a.height!==ST.h){ ST.h=a.height; stPost({type:'streamlit:setFrameHeight',height:a.height}); }
   ST.serverEdits=a.n_edits||0;
   let changed=false;
-  if(a.net_token&&a.net_token!==ST.netToken){ ST.netToken=a.net_token; changed=true;
-    try{ const text=await gunzipB64(a.net); await loadNetText(text,a.net_name||'network.net.xml',false,ST.loaded); ST.loaded=true; }
-    catch(err){ showOverlay('Could not read the network',String(err.message||err),0); console.error(err); } }
+  if(a.net_token&&a.net_token!==ST.netToken){
+    if(!a.net){ if(ST.askedNet!==a.net_token||Date.now()-(ST.askedT||0)>6000){ ST.askedNet=a.net_token; ST.askedT=Date.now(); stSend({need_net:true,actions:[],sel:selInfo()}); } }
+    else { const old=ST.netToken; ST.netToken=a.net_token; changed=true;
+      try{ const t0=performance.now(); const text=await gunzipB64(a.net); await loadNetText(text,a.net_name||'network.net.xml',false,ST.loaded); ST.loaded=true; ST.loadMs=performance.now()-t0;
+        if(old){ try{ localStorage.removeItem('sns:pending:'+old); }catch(_){} }
+        restorePending(); }
+      catch(err){ showOverlay('Could not read the network',String(err.message||err),0); console.error(err); } } }
   if(ST.pending&&(a.ack_seq||0)>=ST.pending.seq){ const p=ST.pending; ST.pending=null; showBusy(false);
     if(a.error){ if(S.opts.live){ S.opts.live=false; $('#oLive').checked=false; } toast(a.error+(p.patch?' Live rebuild is paused: undo the edit or change it, then press Apply.':''),10000); }
     else if(p.patch&&!changed&&netEditCount()>0){ S.edits=newEdits(); S.hist=[]; editsChanged(); }
-    if(!a.error&&ST.afterBreak){ const jb=ST.afterBreak; ST.afterBreak=null; afterBreak(jb); } else ST.afterBreak=null; }
+    if(!a.error&&p.breaks&&p.breaks.length) afterBreak(p.breaks); }
   if(a.message&&a.msg_token!==ST.msgToken){ ST.msgToken=a.msg_token; if(!a.error) toast(a.message,6000); }
   if(a.select&&a.select.token!==ST.selToken&&S.net){ ST.selToken=a.select.token;
     const it=a.select.kind==='node'?(S.net.junctions.has(a.select.id)?{kind:'junction',j:S.net.junctions.get(a.select.id)}:null):(S.net.edges.has(a.select.id)?{kind:'edge',edge:S.net.edges.get(a.select.id),lane:null}:null);
@@ -2269,6 +2345,7 @@ window.addEventListener('message',ev=>{ const d=ev.data; if(d&&d.type==='streaml
 setInterval(()=>{ if(ST.pending&&Date.now()-ST.pending.t>180000){ ST.pending=null; showBusy(false); updateButtons(); toast('No answer from the app. Press Apply to try again.',6000); } },5000);
 $('#btnApply').addEventListener('click',()=>sendEdits([]));
 $('#btnMergeAll').addEventListener('click',()=>{ if(!S.net) return; select(null); setTab('inspect'); setTimeout(()=>{ const i=$('#nsDist'); if(i){ i.focus(); i.select(); } },60); });
+$('#oNet').addEventListener('change',e=>{ S.opts.netLayer=e.target.value; draw(); });
 $('#oBend').addEventListener('change',e=>{ S.opts.bend=e.target.value; draw(); });
 $('#oLive').addEventListener('change',e=>{ S.opts.live=e.target.checked; if(S.opts.live) scheduleLive(); updateButtons(); });
 $('#oMap').addEventListener('change',e=>{ S.opts.mapKind=e.target.value; S.opts.sat=e.target.value!=='off'; try{ localStorage.setItem('sns:map',e.target.value); }catch(_){}

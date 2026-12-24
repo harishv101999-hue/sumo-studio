@@ -22,10 +22,16 @@ def _encoded(path, mtime):
     return base64.b64encode(gzip.compress(data, 6)).decode("ascii")
 
 
-def editor(net_path, key, height=760, ack_seq=0, error=None, message=None, msg_token=0, select=None, n_edits=0):
-    """Show the editor. Returns the page's last message ({"seq", "actions": [...], "sel": {...}}) or None."""
+def token(net_path):
+    return "%s:%d" % (os.path.basename(net_path), int(os.path.getmtime(net_path) * 1000))
+
+
+def editor(net_path, key, height=760, ack_seq=0, error=None, message=None, msg_token=0, select=None, n_edits=0,
+           send_net=True):
+    """Show the editor. Returns the page's last message ({"seq", "actions": [...], "sel": {...}}) or None.
+    The network itself (several MB) is sent only with send_net; the page asks for it when it lacks it."""
     mt = os.path.getmtime(net_path)
-    return _component(net=_encoded(net_path, mt), net_token="%s:%d" % (os.path.basename(net_path), int(mt * 1000)),
+    return _component(net=_encoded(net_path, mt) if send_net else None, net_token=token(net_path),
                       net_name=os.path.basename(net_path), height=int(height), ack_seq=int(ack_seq or 0),
                       error=error, message=message, msg_token=int(msg_token or 0), select=select,
                       n_edits=int(n_edits), key=key, default=None)

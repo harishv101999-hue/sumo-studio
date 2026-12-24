@@ -375,7 +375,7 @@ def tls_link_edges(net, tls_id):
 
 # --------------------------------------------------------------------------- edits
 EDIT_KINDS = ["lanes", "speed", "width", "node_shape", "clean_junction", "junction_turns", "close", "add_link", "node_type",
-              "move_node", "edge_shape", "join_nodes", "split_edge", "patch", "break_junction", "join_all"]
+              "move_node", "edge_shape", "join_nodes", "split_edge", "patch", "break_junction", "join_all", "batch"]
 
 
 def _apply_patch(src_net, edits, out_net, lefthand=True, log=None):
@@ -591,7 +591,7 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
     through a plain-XML round trip, because netconvert cannot patch those.
     """
     edits = list(edits or [])
-    if not any(e.get("kind") in GEOMETRY_KINDS or e.get("kind") == "patch" for e in edits):
+    if not any(e.get("kind") in GEOMETRY_KINDS or e.get("kind") in ("patch", "batch") for e in edits):
         return _apply_patch(src_net, edits, out_net, lefthand, log)
     # edits run in the order they were made: runs of road/node edits as one patch, runs of shape edits as one
     # plain-XML round trip; a merge ends a run, because it changes node and road ids for the edits after it
@@ -602,6 +602,16 @@ def apply_edits(src_net, edits, out_net, lefthand=True, log=None):
                 steps.append((cur_geo, cur))
                 cur = []
             steps.append(("raw", [e]))
+            continue
+        if e.get("kind") == "batch":   # everything from one Apply in the network editor: its patch files, then
+            if cur:                    # its break / merge actions together in one plain-XML round trip (they all
+                steps.append((cur_geo, cur))   # name junctions of the network the editor showed)
+                cur = []
+            if any((e.get("files") or {}).values()):
+                steps.append(("raw", [e]))
+            acts = [a for a in e.get("actions") or [] if a.get("kind") in ("break_junction", "join_nodes", "clean_junction", "join_all")]
+            if acts:
+                steps.append((True, acts))
             continue
         g = e.get("kind") in GEOMETRY_KINDS
         if cur and g != cur_geo:
